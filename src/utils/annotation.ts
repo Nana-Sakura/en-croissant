@@ -93,7 +93,7 @@ export const ANNOTATION_INFO: Record<Annotation, AnnotationInfo> = {
         group: "basic",
         name: "Good",
         translationKey: "Good",
-        color: "teal",
+        color: "blue",
         nag: 1,
     },
     "!?": {
@@ -182,11 +182,11 @@ export const ANNOTATION_INFO: Record<Annotation, AnnotationInfo> = {
     "∆": { name: "With the idea", translationKey: "WithIdea", nag: 140 },
     "□": { name: "Only move", translationKey: "OnlyMove", nag: 7 },
     "⨀": { name: "Zugzwang", translationKey: "Zugzwang", nag: 22 },
-    "⊗": { name: "Miss", translationKey: "Miss", color: "red", nag: 9 },
+    "⊗": { group: "basic", name: "Miss", translationKey: "Miss", color: "red", nag: 9 },
 };
 
 export function isBasicAnnotation(
     annotation: string,
-): annotation is "!" | "!!" | "?" | "??" | "!?" | "?!" {
-    return ["!", "!!", "?", "??", "!?", "?!"].includes(annotation);
+): annotation is "!" | "!!" | "?" | "??" | "!?" | "?!" | "⊗" {
+    return ["!", "!!", "?", "??", "!?", "?!", "⊗"].includes(annotation);
 }

@@ -3,7 +3,8 @@ import { makeFen } from "chessops/fen";
 import { parseSan } from "chessops/san";
 import { beforeEach, expect, test } from "vitest";
 import { createTreeStore } from "@/state/store/tree";
-import { createNode, defaultTree, type TreeState } from "@/utils/treeReducer";
+import { getGameStats, getMainLine } from "@/utils/chess";
+import { createNode, defaultTree, getDisplayedAnnotations, type TreeState } from "@/utils/treeReducer";
 
 const store = createTreeStore();
 
@@ -430,23 +431,27 @@ test("should handle setFen", () => {
 
 test("should handle setScore", () => {
     store.setState({ ...treeE4D5(), position: [0] });
-    store.getState().setScore({
-        value: {
-            type: "mate",
-            value: 1,
+    store.getState().setScore(
+        {
+            value: {
+                type: "mate",
+                value: 1,
+            },
+            wdl: null,
         },
-        wdl: null,
-    });
+        17,
+    );
 
     expect(getNewState()).toStrictEqual({
         ...treeE4D5(),
-        dirty: true,
+        dirty: false,
         position: [0],
         root: {
             ...treeE4D5().root,
             children: [
                 {
                     ...treeE4D5().root.children[0],
+                    depth: 17,
                     score: {
                         value: {
                             type: "mate",
@@ -548,6 +553,16 @@ test("should handle addAnalysis", () => {
             children: [
                 {
                     ...treeE4D5().root.children[0],
+                    depth: 1,
+                    engineAnnotation: null,
+                    engineQuality: undefined,
+                    book: false,
+                    reportQuality: "best",
+                    reportDepth: 1,
+                    reportEvaluation: {
+                        best: { type: "cp", value: 10 },
+                        played: { type: "cp", value: 10 },
+                    },
                     score: {
                         value: {
                             type: "cp",
@@ -557,6 +572,7 @@ test("should handle addAnalysis", () => {
                     },
                 },
             ],
+            depth: 1,
             score: {
                 value: {
                     type: "cp",
@@ -567,6 +583,347 @@ test("should handle addAnalysis", () => {
         },
     });
 });
+
+test("should handle setEngineJudgment without dirtying the game", () => {
+    store.setState({ ...treeE4D5(), position: [0, 0] });
+    store.getState().setEngineJudgment({ annotation: "?!", book: false, path: [0, 0] });
+
+    const state = getNewState();
+    expect(state.dirty).toBe(false);
+    expect(store.getState().root.children[0].children[0].engineAnnotation).toBe("?!");
+    expect(store.getState().root.children[0].children[0].book).toBe(false);
+
+    // A stale path must not modify another node.
+    store.getState().setEngineJudgment({ annotation: "??", path: [0] });
+    expect(store.getState().root.children[0].engineAnnotation).toBeUndefined();
+});
+
+test("should add engine annotations for bad moves from the report", () => {
+    store.setState({ ...treeE4D5(), position: [0, 0] });
+    store
+        .getState()
+        .addAnalysis(
+            [lineAnalysis(["e2e4"], 10), lineAnalysis(["g8f6"], 0), lineAnalysis(["g1f3"], 400)],
+            { showVariations: false },
+        );
+
+    // Black played d5 although the engine wanted Nf6, giving white a big edge.
+    expect(store.getState().root.children[0].children[0].annotations).toContain("??");
+});
+
+test("a new report replaces the basic annotations of the previous one", () => {
+    const tree = treeE4D5();
+    tree.root.children[0].annotations = ["!!"];
+    store.setState(tree);
+    store
+        .getState()
+        .addAnalysis(
+            [lineAnalysis(["e2e4"], 10), lineAnalysis(["g8f6"], 0), lineAnalysis(["g1f3"], 400)],
+            { showVariations: false },
+        );
+
+    // e4 is the engine's best move now, so the stale brilliancy is gone.
+    expect(store.getState().root.children[0].annotations).not.toContain("!!");
+});
+
+test("should mark report book moves and not classify them", () => {
+    store.setState({ ...treeE4D5(), position: [0, 0] });
+    store
+        .getState()
+        .addAnalysis(
+            [
+                lineAnalysis(["e2e4"], 10, { book: true }),
+                lineAnalysis(["g8f6"], 0, { book: true }),
+                lineAnalysis(["g1f3"], 400, { book: true }),
+            ],
+            { showVariations: false },
+        );
+
+    const child = store.getState().root.children[0].children[0];
+    expect(child.book).toBe(true);
+    expect(child.annotations).toEqual([]);
+});
+
+test("a report annotates Sindarov's 12...d5 and 13...Rxf3 using the existing MultiPV", () => {
+    const tree = defaultTree("r1bq2k1/pp1pp1bp/1nn2rp1/8/8/2N2NQ1/PPPB1PPP/2KR1B1R b - - 1 12");
+    tree.headers.black_elo = 2782;
+    store.setState(tree);
+    store.getState().makeMoves({ payload: ["d5", "Be3", "Rxf3", "Qxf3"] });
+    const analysis = (depth: number, entries: [string, number][]) => ({
+        novelty: false,
+        is_sacrifice: false,
+        best: entries.map(([pv, score], i) => ({
+            ...lineAnalysis(pv.split(" "), score).best[0],
+            depth,
+            multipv: i + 1,
+        })),
+    });
+    // Stockfish 19, three lines per position, one second for each search.
+    store.getState().addAnalysis([
+        analysis(15, [
+            ["d7d5 h2h4 h7h5", 2],
+            ["f6f5 h2h4 d7d5", 63],
+            ["d7d6 h2h4 h7h5", 84],
+        ]),
+        analysis(18, [
+            ["h2h4 h7h5 d2g5", 0],
+            ["d2g5 f6f7 h2h4", 0],
+            ["d2e3 f6f3 g3f3", -30],
+        ]),
+        analysis(16, [
+            ["f6f3 g3f3 d5d4", -13],
+            ["f6f5 h2h4 d5d4", 10],
+            ["f6f8 h2h4 d5d4", 18],
+        ]),
+        analysis(17, [
+            ["g2f3 d5d4", -2],
+            ["g3f3 d5d4 c3b5", -29],
+            ["e3b6 f3g3 b6d8", -487],
+        ]),
+        analysis(19, [
+            ["d5d4 c3b5 c8f5", -35],
+            ["c8e6 e3b6 d8b6", 155],
+            ["e7e6 h2h4", 223],
+        ]),
+    ]);
+    expect(store.getState().getNode([0])).toMatchObject({
+        reportQuality: "great",
+        annotations: ["!"],
+    });
+    expect(store.getState().getNode([0, 0, 0])).toMatchObject({
+        reportQuality: "brilliant",
+        annotations: ["!!"],
+    });
+});
+
+test("report phase accuracy uses the played candidate from the same engine search", () => {
+    store.setState(treeE4D5());
+    store.getState().addAnalysis([
+        lineAnalysis(["e2e4"], 10),
+        {
+            ...lineAnalysis(["e7e5"], 0),
+            best: [
+                ...lineAnalysis(["e7e5"], 0).best,
+                { ...lineAnalysis(["d7d5"], 400).best[0], multipv: 2 },
+            ],
+        },
+        lineAnalysis(["g1f3"], -10),
+    ]);
+    const { phaseAccuracy, whiteAccuracy, blackAccuracy } = getGameStats(store.getState().root);
+    expect(whiteAccuracy).toBe(100);
+    expect(blackAccuracy).toBeLessThan(50);
+    expect(phaseAccuracy.opening).toEqual({
+        white: { accuracy: whiteAccuracy, moves: 1 },
+        black: { accuracy: expect.closeTo(blackAccuracy, 10), moves: 1 },
+    });
+    expect(phaseAccuracy.endgame).toEqual({ white: null, black: null });
+});
+
+test("report move counts ignore live ratings until regenerated but reflect manual glyphs", () => {
+    store.getState().makeMoves({ payload: ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4"] });
+    const blackExcellent = lineAnalysis(["d7d5"], 0);
+    blackExcellent.best.push({ ...lineAnalysis(["e7e5"], 10).best[0], multipv: 2 });
+    const whiteGood = lineAnalysis(["d2d4"], 0);
+    whiteGood.best.push({ ...lineAnalysis(["g1f3"], -40).best[0], multipv: 2 });
+    const report = [
+        lineAnalysis(["e2e4"], 0),
+        blackExcellent,
+        whiteGood,
+        lineAnalysis(["b8c6"], 0),
+        lineAnalysis(["f1b5"], 0, { book: true }),
+    ];
+    store.getState().addAnalysis(report);
+    const actions = store.getState();
+    actions.goToMove([0]);
+    actions.setEngineJudgment({ quality: "book", book: true });
+    actions.goToMove([0, 0, 0, 0, 0]);
+    actions.setEngineJudgment({ quality: "excellent" });
+    actions.goToMove([0, 0, 0, 0, 0, 0]);
+    actions.setEngineJudgment({ quality: "good" });
+    actions.goToEnd();
+    actions.setEngineJudgment({ quality: "book", book: true });
+    actions.goToStart();
+    actions.makeMove({ payload: "d4" });
+    actions.setEngineJudgment({ quality: "best" });
+
+    const stats = () => getGameStats(store.getState().root);
+    expect(stats().positiveMoveCounts).toEqual({
+        white: { best: 1, excellent: 0, good: 1 },
+        black: { best: 0, excellent: 1, good: 0 },
+    });
+    expect(stats().blackBook).toBe(1);
+    expect(stats().whiteBook).toBe(0);
+    actions.goToMove([0, 0, 0]);
+    actions.setAnnotation("⊗");
+    expect(stats().whiteAnnotations["⊗"]).toBe(1);
+    expect(stats().positiveMoveCounts.white.good).toBe(0);
+
+    actions.addAnalysis(report.map((position) => ({ ...position, book: false })));
+    expect(stats().blackBook).toBe(0);
+    expect(stats().positiveMoveCounts.black.best).toBe(1);
+});
+
+test("phase accuracy handles a black-to-move start and a middlegame-to-endgame transition", () => {
+    store.setState(defaultTree("r3k2r/8/1q6/8/8/2B5/1N6/R3K2R b - - 0 20"));
+    store.getState().makeMoves({ payload: ["h8g8", "h1g1", "b6b2", "c3b2"] });
+    store
+        .getState()
+        .addAnalysis([
+            lineAnalysis(["h8g8"], 10),
+            lineAnalysis(["h1g1"], 20),
+            lineAnalysis(["b6b2"], 30),
+            lineAnalysis(["c3b2"], 40),
+            lineAnalysis(["a8b8"], 50),
+        ]);
+    const { phaseAccuracy } = getGameStats(store.getState().root);
+    const score = { accuracy: 100, moves: 1 };
+    expect(phaseAccuracy).toEqual({
+        opening: { white: null, black: null },
+        middlegame: { white: score, black: score },
+        endgame: { white: score, black: score },
+    });
+});
+
+test("performance Elo needs paired report evidence but ignores the result and opponent rating", () => {
+    const moves = "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 d6 c3 O-O h3 Nb8 d4 Nbd7 c4 c6".split(" ");
+    const actions = store.getState();
+    const score = { value: { type: "cp" as const, value: 0 }, wdl: null };
+    actions.setScore(score, 18);
+    for (const move of moves) {
+        actions.makeMove({ payload: move });
+        actions.setScore(score, 18);
+    }
+    const headers = {
+        ...store.getState().headers,
+        white_elo: 1500,
+        black_elo: 2200,
+        result: "1-0" as const,
+    };
+    const stats = (gameHeaders: TreeState["headers"] = headers) =>
+        getGameStats(store.getState().root, gameHeaders);
+    expect(stats().whiteAccuracy).toBeCloseTo(100);
+    expect(stats().whiteEstimatedRating).toBe(0);
+
+    const mainLine = getMainLine(store.getState().root);
+    expect(mainLine).toHaveLength(moves.length);
+    const report = [...mainLine, "b1c3"].map((uci) => lineAnalysis([uci], 0));
+    actions.addAnalysis(report);
+    const whiteEstimate = stats().whiteEstimatedRating;
+    expect(whiteEstimate).toBeGreaterThan(1500);
+    expect(stats({ ...headers, black_elo: 1100, result: "0-1" }).whiteEstimatedRating).toBe(
+        whiteEstimate,
+    );
+    const estimateWithoutRating = stats({ ...headers, white_elo: undefined }).whiteEstimatedRating;
+    expect(estimateWithoutRating).toBeGreaterThan(0);
+    expect(Math.abs(whiteEstimate - estimateWithoutRating)).toBeLessThanOrEqual(100);
+
+    actions.addAnalysis(report.map((row) => ({ ...row, book: true })));
+    expect(stats().whiteAccuracy).toBeCloseTo(100);
+    expect(stats().whiteEstimatedRating).toBe(0);
+    actions.addAnalysis(
+        report.map((row) => ({
+            ...row,
+            best: row.best.map((line) => ({ ...line, depth: 10 })),
+        })),
+    );
+    expect(stats().whiteEstimatedRating).toBe(0);
+});
+
+test("one zero does not collapse a four-move endgame", () => {
+    store.setState(defaultTree("r3k3/8/8/8/8/8/8/R3K3 w - - 0 1"));
+    const moves = ["e1f1", "e8f8", "a1b1", "a8b8", "f1g1", "f8g8", "b1a1"];
+    store.getState().makeMoves({ payload: moves });
+    const analysis = [...moves, "b8a8"].map((uci) => lineAnalysis([uci], 0));
+    analysis[6].best = [
+        lineAnalysis(["b1b2"], 1000).best[0],
+        { ...lineAnalysis([moves[6]], -1000).best[0], multipv: 2 },
+    ];
+    store.getState().addAnalysis(analysis);
+    const { phaseAccuracy } = getGameStats(store.getState().root);
+    expect(phaseAccuracy.endgame.white?.moves).toBe(4);
+    expect(phaseAccuracy.endgame.white?.accuracy).toBeCloseTo(51.56, 2);
+    expect(phaseAccuracy.endgame.black).toEqual({ accuracy: 100, moves: 3 });
+});
+
+test("live judgement overrides the displayed report glyph while retaining the report", () => {
+    store.getState().makeMove({ payload: "e4" });
+    const root = lineAnalysis(["e2e4"], 0);
+    root.best.push({ ...lineAnalysis(["d2d4"], -300).best[0], multipv: 2 });
+    store.getState().addAnalysis([root, lineAnalysis(["e7e5"], 0)]);
+    store.getState().save();
+    expect(store.getState().currentNode().reportQuality).toBe("great");
+    expect(getDisplayedAnnotations(store.getState().currentNode())).toEqual(["!"]);
+    store.getState().setEngineJudgment({ quality: "best", path: [0] });
+    expect(getDisplayedAnnotations(store.getState().currentNode())).toEqual([]);
+    expect(store.getState().currentNode().annotations).toEqual(["!"]);
+    expect(store.getState().dirty).toBe(false);
+    store.getState().setEngineJudgment({ path: [0] });
+    expect(getDisplayedAnnotations(store.getState().currentNode())).toEqual(["!"]);
+});
+
+test("a shorter report clears stale scores and verdicts from its uncovered moves", () => {
+    store.getState().makeMoves({ payload: ["e4", "e5"] });
+    const root = lineAnalysis(["e2e4"], 0);
+    const afterFirst = lineAnalysis(["e7e5"], 0);
+    const afterSecond = lineAnalysis(["g1f3"], 0);
+    store.getState().addAnalysis([root, afterFirst, afterSecond]);
+    expect(store.getState().getNode([0, 0])?.reportDepth).toBe(18);
+    store.getState().addAnalysis([root, afterFirst]);
+    const node = store.getState().getNode([0, 0]);
+    expect(node?.reportQuality).toBeUndefined();
+    expect(node?.reportEvaluation).toBeUndefined();
+    expect(node?.reportDepth).toBeUndefined();
+    expect(node?.score).toBeNull();
+    expect(getGameStats(store.getState().root).phaseAccuracy.opening.black).toBeNull();
+});
+
+test("the report scores a checkmating move even without an engine evaluation of the final board", () => {
+    store.getState().makeMoves({ payload: ["f3", "e5", "g4", "Qh4#"] });
+    store
+        .getState()
+        .addAnalysis([
+            lineAnalysis(["f2f3"], 10),
+            lineAnalysis(["e7e5"], 20),
+            lineAnalysis(["g2g4"], -20),
+            lineAnalysis(["d8h4"], -1000),
+            { best: [], novelty: false, is_sacrifice: false },
+        ]);
+    const { root } = store.getState();
+    expect(store.getState().getNode([0, 0, 0, 0])?.reportEvaluation?.played).toEqual({
+        type: "mate",
+        value: -1,
+    });
+    expect(getGameStats(root).phaseAccuracy.opening.black).toEqual({ accuracy: 100, moves: 2 });
+});
+
+test("legacy position evaluations never bridge a gap in coverage", () => {
+    const { root } = treeE4D5();
+    root.children[0].children[0].score = { value: { type: "cp", value: 200 }, wdl: null };
+    expect(getGameStats(root).phaseAccuracy.opening).toEqual({ white: null, black: null });
+});
+
+function lineAnalysis(
+    uciMoves: string[],
+    score: number,
+    { book = false }: { book?: boolean } = {},
+) {
+    return {
+        best: [
+            {
+                depth: 18,
+                multipv: 1,
+                nodes: 1,
+                score: { value: { type: "cp" as const, value: score }, wdl: null },
+                nps: 1000,
+                sanMoves: [uciMoves[0]],
+                uciMoves,
+            },
+        ],
+        novelty: false,
+        is_sacrifice: false,
+        book,
+    };
+}
 
 test("should handle promoteVariation", () => {
     store.setState(treeE4D5Nf3());

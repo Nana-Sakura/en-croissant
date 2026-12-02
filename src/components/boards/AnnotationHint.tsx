@@ -1,8 +1,7 @@
-import { Box } from "@mantine/core";
 import type { Color, Square } from "chessops";
 import type { ReactNode } from "react";
 import { ANNOTATION_INFO, type Annotation } from "@/utils/annotation";
-import { squareToCoordinates } from "@/utils/chessops";
+import MoveHint from "./MoveHint";
 
 export default function AnnotationHint({
   square,
@@ -13,48 +12,14 @@ export default function AnnotationHint({
   annotation: Annotation;
   orientation: Color;
 }) {
-  const { file, rank } = squareToCoordinates(square, orientation);
   const color = ANNOTATION_INFO[annotation]?.color || "gray";
 
   return (
-    <Box
-      style={{
-        position: "absolute",
-        width: "12.5%",
-        height: "12.5%",
-        left: `${(file - 1) * 12.5}%`,
-        bottom: `${(rank - 1) * 12.5}%`,
-      }}
-    >
-      <Box pl="90%">
-        {
-          <Box
-            style={{
-              transform: "translateY(-40%) translateX(-50%)",
-              zIndex: 100,
-              filter: "url(#shadow)",
-              overflow: "initial",
-              borderRadius: "50%",
-            }}
-            w="45%"
-            h="45%"
-            pos="absolute"
-            bg={color}
-            variant="filled"
-          >
-            <svg viewBox="0 0 100 100">
-              <title>{annotation}</title>
-              <defs>
-                <filter id="shadow">
-                  <feDropShadow dx="0" dy="1" floodOpacity="0.3" stdDeviation="0" />
-                </filter>
-              </defs>
-              <g>{glyphToSvg[annotation]}</g>
-            </svg>
-          </Box>
-        }
-      </Box>
-    </Box>
+    <MoveHint square={square} orientation={orientation} color={color} label={annotation}>
+      <svg viewBox="0 0 100 100" width="100%" height="100%" aria-hidden="true">
+        {glyphToSvg[annotation]}
+      </svg>
+    </MoveHint>
   );
 }
 

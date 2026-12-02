@@ -112,6 +112,9 @@ async getOpeningFromFens(fens: string[]) : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async isPositionInBook(fen: string) : Promise<boolean> {
+    return await TAURI_INVOKE("is_position_in_book", { fen });
+},
 async getOpeningFromName(name: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_opening_from_name", { name }) };
@@ -541,7 +544,7 @@ export type GameSort = "id" | "date" | "whiteElo" | "blackElo" | "averageElo" | 
 export type GameState = { gameId: string; status: GameStatus; initialFen: string; moves: GameMove[]; currentFen: string; ply: number; turn: string; whiteTime: bigint | null; blackTime: bigint | null; whitePlayer: string; blackPlayer: string }
 export type GameStatus = "playing" | { finished: { result: GameResult } }
 export type GoMode = { t: "PlayersTime"; c: PlayersTime } | { t: "Depth"; c: number } | { t: "Time"; c: number } | { t: "Nodes"; c: number } | { t: "Infinite" }
-export type MoveAnalysis = { best: BestMoves[]; novelty: boolean; is_sacrifice: boolean }
+export type MoveAnalysis = { best: BestMoves[]; novelty: boolean; is_sacrifice: boolean; book: boolean }
 export type NormalizedGame = { id: number; fen: string; event: string; site: string; date?: string | null; time?: string | null; round?: string | null; white: string; white_elo?: number | null; black: string; black_elo?: number | null; result: Outcome; ply_count?: number | null; moves: string; time_control?: string | null; other?: Partial<{ [key in string]: string }> | null }
 export type OpeningBookConfig = { path: string; maxPly?: bigint }
 export type OutOpening = { name: string; fen: string }

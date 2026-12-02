@@ -22,20 +22,26 @@ import AnnotationEditor from "./AnnotationEditor";
 const SymbolButton = memo(function SymbolButton({
   curAnnotations,
   annotation,
+  disabled,
 }: {
   curAnnotations: Annotation[];
   annotation: Annotation;
+  disabled?: boolean;
 }) {
   const { t } = useTranslation();
 
   const store = useContext(TreeStateContext)!;
   const setAnnotation = useStore(store, (s) => s.setAnnotation);
   const { translationKey, name, color } = ANNOTATION_INFO[annotation];
+  const label = translationKey ? t(`Annotate.${translationKey}`) : name;
   const isActive = curAnnotations.includes(annotation);
   const theme = useMantineTheme();
   return (
-    <Tooltip label={translationKey ? t(`Annotate.${translationKey}`) : name} position="bottom">
+    <Tooltip label={label} position="bottom">
       <ActionIcon
+        aria-label={label}
+        aria-pressed={isActive}
+        disabled={disabled}
         onClick={() => setAnnotation(annotation)}
         variant={isActive ? "filled" : "default"}
         color={isBasicAnnotation(annotation) ? color : theme.primaryColor}
@@ -48,9 +54,9 @@ const SymbolButton = memo(function SymbolButton({
 
 const showMoreSymbolsAtom = atom(false);
 
-const BASIC = ["!!", "!", "!?", "?!", "?", "??"] as const;
+const BASIC = ["!!", "!", "!?", "?!", "?", "??", "⊗"] as const;
 const ADVANTAGE = ["+-", "±", "⩲", "=", "∞", "⩱", "∓", "-+"] as const;
-const EXTRA = ["N", "↑↑", "↑", "→", "⇆", "=∞", "⊕", "∆", "□", "⨀", "⊗"] as const;
+const EXTRA = ["N", "↑↑", "↑", "→", "⇆", "=∞", "⊕", "∆", "□", "⨀"] as const;
 
 function AnnotationPanel() {
   const store = useContext(TreeStateContext)!;
@@ -62,13 +68,14 @@ function AnnotationPanel() {
   return (
     <Stack h="100%" gap={0} py="sm">
       <Stack gap={0}>
-        <Group grow px="sm">
+        <Group grow gap="xs" px="sm">
           {BASIC.map((annotation) => {
             return (
               <SymbolButton
                 key={annotation}
                 curAnnotations={currentNode.annotations}
                 annotation={annotation}
+                disabled={annotation === "⊗" && !currentNode.move}
               />
             );
           })}

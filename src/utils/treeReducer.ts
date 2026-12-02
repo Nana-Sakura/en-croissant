@@ -2,7 +2,8 @@ import type { DrawShape } from "@lichess-org/chessground/draw";
 import type { Move } from "chessops";
 import { INITIAL_FEN } from "chessops/fen";
 import type { Outcome, Score } from "@/bindings";
-import type { Annotation } from "./annotation";
+import { type Annotation, isBasicAnnotation } from "./annotation";
+import { annotationForQuality, type MoveEvaluation, type MoveQuality } from "./classification";
 import { positionFromFen } from "./chessops";
 
 export interface TreeState {
@@ -23,12 +24,33 @@ export interface TreeNode {
     halfMoves: number;
     shapes: DrawShape[];
     annotations: Annotation[];
+    /** Engine judgement of the move into this position, shown but not saved. */
+    engineAnnotation?: Annotation | null;
+    engineQuality?: MoveQuality;
+    /** Scores from the same report run. Null indicates an unevaluated move. */
+    reportEvaluation?: MoveEvaluation | null;
+    reportQuality?: MoveQuality;
+    /** Depth of the evidence used to grade the move, independent of live position depth. */
+    reportDepth?: number;
+    /** The move into this position is opening theory. */
+    book?: boolean;
     comment: string;
     clock?: number;
     elapsedTime?: number;
     unknownNags?: number[];
     // Raw PGN comments before the first move of this variation.
     startingComments?: string[];
+}
+
+export function getDisplayedAnnotations(node: TreeNode): Annotation[] {
+    const reportAnnotation =
+        node.engineQuality && node.reportQuality ? annotationForQuality(node.reportQuality) : null;
+    const annotations = reportAnnotation
+        ? node.annotations.filter((annotation) => annotation !== reportAnnotation)
+        : node.annotations;
+    return node.engineAnnotation && !annotations.some(isBasicAnnotation)
+        ? [node.engineAnnotation, ...annotations]
+        : annotations;
 }
 
 export type ListNode = {

@@ -74,12 +74,22 @@ export type GamePhases = {
     endgamePly: number | null;
 };
 
-export function getGamePhases(boards: Chess[]): GamePhases {
+export const GAME_PHASES = ["opening", "middlegame", "endgame"] as const;
+export type GamePhase = (typeof GAME_PHASES)[number];
+
+export function phaseAtPly(phases: GamePhases, ply: number): GamePhase {
+    if (phases.endgamePly !== null && ply >= phases.endgamePly) return "endgame";
+    if (phases.middlegamePly !== null && ply >= phases.middlegamePly) return "middlegame";
+    return "opening";
+}
+
+export function getGamePhases(boards: readonly (Chess | null)[]): GamePhases {
     let middlegamePly: number | null = null;
     let endgamePly: number | null = null;
 
     for (let i = 0; i < boards.length; i++) {
         const board = boards[i];
+        if (!board) continue;
         if (middlegamePly === null) {
             if (majorsAndMinors(board) <= 10 || backrankSparse(board) || mixedness(board) > 150) {
                 middlegamePly = i;
@@ -89,6 +99,7 @@ export function getGamePhases(boards: Chess[]): GamePhases {
         if (middlegamePly !== null && endgamePly === null) {
             if (majorsAndMinors(board) <= 6) {
                 endgamePly = i;
+                break;
             }
         }
     }

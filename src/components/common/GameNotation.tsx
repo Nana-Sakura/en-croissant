@@ -42,7 +42,7 @@ import {
 } from "@/state/atoms";
 import { keyMapAtom } from "@/state/keybinds";
 import { formatScore } from "@/utils/score";
-import { getNodeAtPath, type TreeNode } from "@/utils/treeReducer";
+import { getDisplayedAnnotations, getNodeAtPath, type TreeNode } from "@/utils/treeReducer";
 import CompleteMoveCell from "./CompleteMoveCell";
 import styles from "./GameNotation.module.css";
 import OpeningName from "./OpeningName";
@@ -214,7 +214,8 @@ const RenderVariationTree = memo(
             <React.Fragment key={variation.fen}>
               <CompleteMoveCell
                 targetRef={targetRef}
-                annotations={variation.annotations}
+                annotations={getDisplayedAnnotations(variation)}
+                book={variation.book}
                 comment={variation.comment}
                 halfMoves={variation.halfMoves}
                 move={moveNotationType === "lan" ? makeLan(variation) : variation.san}
@@ -235,7 +236,8 @@ const RenderVariationTree = memo(
         {variations.length > 0 && (
           <CompleteMoveCell
             targetRef={targetRef}
-            annotations={variations[0].annotations}
+            annotations={getDisplayedAnnotations(variations[0])}
+            book={variations[0].book}
             comment={variations[0].comment}
             halfMoves={variations[0].halfMoves}
             move={moveNotationType === "lan" ? makeLan(variations[0]) : variations[0].san}
@@ -474,7 +476,8 @@ const TableNotation = memo(function TableNotation({
                         <Box key={variation.fen} className={styles.variationBorder} mb={4}>
                           <CompleteMoveCell
                             targetRef={targetRef}
-                            annotations={variation.annotations}
+                            annotations={getDisplayedAnnotations(variation)}
+                            book={variation.book}
                             comment={variation.comment}
                             halfMoves={variation.halfMoves}
                             move={moveNotationType === "lan" ? makeLan(variation) : variation.san}
@@ -539,7 +542,8 @@ function RowSegment({
         {white ? (
           <CompleteMoveCell
             targetRef={targetRef}
-            annotations={white.annotations}
+            annotations={getDisplayedAnnotations(white)}
+            book={white.book}
             comment={white.comment}
             halfMoves={white.halfMoves}
             move={moveNotationType === "lan" ? makeLan(white) : white.san}
@@ -559,7 +563,8 @@ function RowSegment({
         {black ? (
           <CompleteMoveCell
             targetRef={targetRef}
-            annotations={black.annotations}
+            annotations={getDisplayedAnnotations(black)}
+            book={black.book}
             comment={black.comment}
             halfMoves={black.halfMoves}
             move={moveNotationType === "lan" ? makeLan(black) : black.san}

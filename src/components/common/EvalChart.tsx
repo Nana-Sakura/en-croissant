@@ -19,13 +19,14 @@ import { reportTypeAtom } from "@/state/atoms";
 import { ANNOTATION_INFO, isBasicAnnotation } from "@/utils/annotation";
 import { positionFromFen } from "@/utils/chessops";
 import { skipWhile, takeWhile } from "@/utils/misc";
-import { getGamePhases } from "@/utils/phase";
+import type { GamePhases } from "@/utils/phase";
 import { formatScore } from "@/utils/score";
 import { type ListNode, type TreeNode, treeIteratorMainLine } from "@/utils/treeReducer";
 import classes from "./EvalChart.module.css";
 import { TreeStateContext } from "./TreeStateContext";
 
 interface EvalChartProps {
+  phases: GamePhases;
   isAnalysing: boolean;
   startAnalysis: () => void;
 }
@@ -145,18 +146,31 @@ function EvalChart(props: EvalChartProps) {
   };
 
   const data = [...getData()];
-  const nodes = getNodes();
-
-  const phases = useMemo(() => {
-    const validBoards = nodes.map((n) => positionFromFen(n.node.fen)[0]).filter((b) => b !== null);
-    return getGamePhases(validBoards);
-  }, [nodes]);
+  const { phases } = props;
 
   const currentPositionName = data.find((point) => equal(point.movePath, position))?.name;
 
-  const middlegamePositionName =
-    phases.middlegamePly !== null ? data[phases.middlegamePly]?.name : null;
-  const endgamePositionName = phases.endgamePly !== null ? data[phases.endgamePly]?.name : null;
+  const middlegamePositionName = data.find(
+    (point) => point.movePath.length === phases.middlegamePly,
+  )?.name;
+  const endgamePositionName = data.find(
+    (point) => point.movePath.length === phases.endgamePly,
+  )?.name;
+
+  const referenceLines = [
+    { x: currentPositionName, color: theme.colors[theme.primaryColor][7] },
+    ...[
+      { x: middlegamePositionName, label: t("Board.Analysis.Middlegame") },
+      { x: endgamePositionName, label: t("Board.Analysis.Endgame") },
+    ]
+      .filter(({ x }) => x !== undefined)
+      .map((line) => ({
+        ...line,
+        color: "gray.5",
+        strokeDasharray: "5 5",
+        labelPosition: "insideTopLeft" as const,
+      })),
+  ];
 
   const colouroffset = gradientOffset(data);
 
@@ -193,34 +207,7 @@ function EvalChart(props: EvalChartProps) {
             splitOffset={colouroffset}
             activeDotProps={{ r: 3, strokeWidth: 1 }}
             dotProps={{ r: 0 }}
-            referenceLines={[
-              {
-                x: currentPositionName,
-                color: theme.colors[theme.primaryColor][7],
-              },
-              ...(middlegamePositionName
-                ? [
-                    {
-                      x: middlegamePositionName,
-                      color: "gray.5",
-                      strokeDasharray: "5 5",
-                      label: t("Board.Analysis.Middlegame"),
-                      labelPosition: "insideTopLeft" as const,
-                    },
-                  ]
-                : []),
-              ...(endgamePositionName
-                ? [
-                    {
-                      x: endgamePositionName,
-                      color: "gray.5",
-                      strokeDasharray: "5 5",
-                      label: t("Board.Analysis.Endgame"),
-                      labelPosition: "insideTopLeft" as const,
-                    },
-                  ]
-                : []),
-            ]}
+            referenceLines={referenceLines}
             areaChartProps={{
               onClick: onChartClick,
               style: { cursor: "pointer" },
@@ -260,24 +247,7 @@ function EvalChart(props: EvalChartProps) {
               fillOpacity={0.8}
               activeDotProps={{ r: 3, strokeWidth: 1 }}
               dotProps={{ r: 0 }}
-              referenceLines={
-                [
-                  {
-                    x: currentPositionName,
-                    color: theme.colors[theme.primaryColor][7],
-                  },
-                  ...(endgamePositionName
-                    ? [
-                        {
-                          x: endgamePositionName,
-                          color: "gray.5",
-                          strokeDasharray: "5 5",
-                          label: t("Board.Analysis.Endgame"),
-                        },
-                      ]
-                    : []),
-                ] as any
-              }
+              referenceLines={referenceLines}
               areaChartProps={{
                 onClick: onChartClick,
                 style: { cursor: "pointer" },

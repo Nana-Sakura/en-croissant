@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use log::info;
 use serde::{Deserialize, Serialize};
 use shakmaty::{fen::Fen, san::San, Chess, EnPassantMode, Position, Setup};
@@ -71,6 +73,37 @@ pub fn get_opening_from_fens(fens: Vec<String>) -> Result<String, Error> {
         }
     }
     Err(Error::NoOpeningFound)
+}
+
+/// Builds the hash key of a position for the opening book.
+///
+/// The book matches on the piece placement, the side to move and the castling
+/// rights only. Clocks and the en passant square are ignored, since the same
+/// opening position can be reached with different clocks and the book must not
+/// care about them.
+fn opening_key(fen: &str) -> Option<String> {
+    let mut parts = fen.split_whitespace();
+    let board = parts.next()?;
+    let turn = parts.next()?;
+    let castling = parts.next()?;
+    Some(format!("{board} {turn} {castling}"))
+}
+
+fn position_key(pos: &Chess) -> String {
+    opening_key(&Fen::from_position(pos, EnPassantMode::Legal).to_string())
+        .expect("a valid FEN has three fields")
+}
+
+/// Whether the position is part of the opening book, i.e. it is reachable by
+/// one of the named opening lines shipped with the application.
+pub fn position_in_book(fen: &str) -> bool {
+    opening_key(fen).is_some_and(|key| OPENING_BOOK.contains(&key))
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn is_position_in_book(fen: &str) -> bool {
+    position_in_book(fen)
 }
 
 pub fn get_opening_from_setup(setup: Setup) -> Result<String, Error> {
@@ -168,6 +201,38 @@ lazy_static! {
     };
 }
 
+lazy_static! {
+    /// Every position that appears in a named opening line, including the
+    /// intermediate positions of the line. This is what makes "book move"
+    /// detection possible: a move is a book move when the resulting position is
+    /// still part of known opening theory.
+    static ref OPENING_BOOK: HashSet<String> = {
+        info!("Initializing opening book positions...");
+
+        let mut book: HashSet<String> = HashSet::new();
+        for opening in OPENINGS.iter() {
+            if let Some(pgn) = &opening.pgn {
+                let mut pos = Chess::default();
+                book.insert(position_key(&pos));
+                for token in pgn.split_whitespace() {
+                    if let Ok(san) = token.parse::<San>() {
+                        if let Ok(mv) = san.to_move(&pos) {
+                            pos.play_unchecked(mv);
+                            book.insert(position_key(&pos));
+                        }
+                    }
+                }
+            } else if let Ok(fen) = Fen::try_from_setup(opening.setup.clone()) {
+                if let Some(key) = opening_key(&fen.to_string()) {
+                    book.insert(key);
+                }
+            }
+        }
+        info!("Opening book contains {} positions", book.len());
+        book
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +243,19 @@ mod tests {
             get_opening_from_fen("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPPKPPP/RNBQ1BNR b kq - 1 2")
                 .unwrap();
         assert_eq!(opening, "Bongcloud Attack");
+    }
+
+    #[test]
+    fn test_position_in_book() {
+        // The starting position is theory.
+        assert!(position_in_book(
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        ));
+        // 1. e4 e5 is theory, regardless of the clocks.
+        assert!(position_in_book(
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 5 9"
+        ));
+        // A random endgame is not.
+        assert!(!position_in_book("8/8/8/8/8/8/8/K6k w - - 0 1"));
     }
 }

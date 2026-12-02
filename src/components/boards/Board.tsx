@@ -44,6 +44,7 @@ import {
   showConsecutiveArrowsAtom,
   showCoordinatesAtom,
   showDestsAtom,
+  showMoveQualityAtom,
   showVariationArrowsAtom,
   snapArrowsAtom,
 } from "@/state/atoms";
@@ -53,6 +54,7 @@ import { ANNOTATION_INFO, isBasicAnnotation } from "@/utils/annotation";
 import { getMoveDestination, getVariationLine } from "@/utils/chess";
 import { chessopsError, forceEnPassant, positionFromFen } from "@/utils/chessops";
 import { getTabFile, getTabGameNumber } from "@/utils/tabs";
+import { getDisplayedAnnotations } from "@/utils/treeReducer";
 import ShowMaterial from "../common/ShowMaterial";
 import { TreeStateContext } from "../common/TreeStateContext";
 import FideInfo from "../databases/FideInfo";
@@ -63,6 +65,8 @@ import { BoardBar } from "./BoardBar";
 import Clock from "./Clock";
 import EvalBar from "./EvalBar";
 import MoveInput from "./MoveInput";
+import { MoveQualityBadge } from "./MoveQualityBadge";
+import MoveQualityHint from "./MoveQualityHint";
 import PromotionModal from "./PromotionModal";
 
 const LARGE_BRUSH = 11;
@@ -344,14 +348,25 @@ function Board({
   }, [practiceLock, editingMode, movable, turn]);
 
   const theme = useMantineTheme();
-  const color = ANNOTATION_INFO[currentNode.annotations[0]]?.color || "gray";
+  // The engine verdict of a move is stored separately from user/report
+  // annotations, but it must be shown everywhere an annotation is shown.
+  const boardAnnotation = getDisplayedAnnotations(currentNode)[0] ?? "";
+  const color = ANNOTATION_INFO[boardAnnotation]?.color || "gray";
   const lightColor = theme.colors[color][6];
   const darkColor = theme.colors[color][8];
 
   const [enableBoardScroll] = useAtom(enableBoardScrollAtom);
   const [snapArrows] = useAtom(snapArrowsAtom);
   const showComments = useAtomValue(currentShowCommentsAtom);
-  const visualAnnotation = showComments ? currentNode.annotations[0] : "";
+  const visualAnnotation = showComments ? boardAnnotation : "";
+  const showMoveQuality = useAtomValue(showMoveQualityAtom);
+  const moveQuality = currentNode.engineQuality ?? currentNode.reportQuality;
+  const hintQuality = currentNode.book
+    ? "book"
+    : showMoveQuality &&
+        (moveQuality === "best" || moveQuality === "excellent" || moveQuality === "good")
+      ? moveQuality
+      : undefined;
 
   const setBoardFen = useCallback(
     (fen: string) => {
@@ -391,7 +406,6 @@ function Board({
             height: "100%",
             gap: "0.5rem",
             flexWrap: "nowrap",
-            overflow: "hidden",
             margin: "0 auto",
             maxWidth:
               containerHeight > 0
@@ -434,20 +448,6 @@ function Board({
             }}
             gap="sm"
           >
-            {showComments &&
-              currentNode.annotations.length > 0 &&
-              currentNode.move &&
-              square !== undefined && (
-                <Box pl="2.5rem" w="100%" h="100%" pos="absolute">
-                  <Box pos="relative" w="100%" h="100%">
-                    <AnnotationHint
-                      orientation={orientation}
-                      square={square}
-                      annotation={currentNode.annotations[0]}
-                    />
-                  </Box>
-                </Box>
-              )}
             <Box
               h="100%"
               style={{
@@ -471,14 +471,14 @@ function Board({
               {evalOpen && <EvalBar score={currentNode.score || null} orientation={orientation} />}
             </Box>
             <Box
-              style={
-                isBasicAnnotation(visualAnnotation)
-                  ? {
-                      "--light-color": lightColor,
-                      "--dark-color": darkColor,
-                    }
-                  : undefined
-              }
+              style={{
+                // Let annotations extend above the mosaic divider and the neighboring panel.
+                zIndex: 2,
+                ...(isBasicAnnotation(visualAnnotation) && {
+                  "--light-color": lightColor,
+                  "--dark-color": darkColor,
+                }),
+              }}
               className={`${classes.chessboard} ${is3d ? "is3d" : ""}`}
               ref={boardRef}
               onClick={() => {
@@ -603,6 +603,22 @@ function Board({
                   },
                 }}
               />
+              {showComments &&
+                currentNode.move &&
+                square !== undefined &&
+                (visualAnnotation ? (
+                  <AnnotationHint
+                    orientation={orientation}
+                    square={square}
+                    annotation={visualAnnotation}
+                  />
+                ) : hintQuality ? (
+                  <MoveQualityHint
+                    orientation={orientation}
+                    square={square}
+                    quality={hintQuality}
+                  />
+                ) : null)}
             </Box>
           </Group>
           <BoardBar
@@ -625,6 +641,7 @@ function Board({
 
             {moveInput && <MoveInput currentNode={currentNode} />}
 
+            <MoveQualityBadge />
             <ShowMaterial fen={currentNode.fen} color={orientation} mode={materialDisplay} />
             {hasClock && (
               <Clock color={orientation} turn={turn} whiteTime={whiteTime} blackTime={blackTime} />

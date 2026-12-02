@@ -1,5 +1,5 @@
 import { minMax } from "@tiptap/react";
-import type { Color } from "chessops";
+import type { Chess, Color } from "chessops";
 import { match } from "ts-pattern";
 import type { BestMoves, Score, ScoreValue } from "@/bindings";
 import type { Annotation } from "./annotation";
@@ -29,6 +29,13 @@ export function formatScore(score: ScoreValue, precision = 2): string {
         }
     }
     return scoreText;
+}
+
+export function getTerminalScore(position?: Chess | null): ScoreValue | null {
+    const outcome = position?.outcome();
+    if (!outcome) return null;
+    if (!outcome.winner) return { type: "cp", value: 0 };
+    return { type: "mate", value: outcome.winner === "white" ? 1 : -1 };
 }
 
 export function getWinChance(centipawns: number) {
@@ -84,15 +91,9 @@ export function getAnnotation(
     const { prevCP, nextCP } = normalizeScores(prev || { type: "cp", value: 0 }, next, color);
     const winChanceDiff = getWinChance(prevCP) - getWinChance(nextCP);
 
-    if (winChanceDiff > 20) {
-        return "??";
-    }
-    if (winChanceDiff > 10) {
-        return "?";
-    }
-    if (winChanceDiff > 5) {
-        return "?!";
-    }
+    if (winChanceDiff > 20) return "??";
+    if (winChanceDiff > 10) return "?";
+    if (winChanceDiff > 5) return "?!";
 
     if (prevMoves.length > 1) {
         const scores = normalizeScores(prevMoves[0].score.value, prevMoves[1].score.value, color);
@@ -105,12 +106,8 @@ export function getAnnotation(
                 prevMoves[0].score.value,
                 color,
             );
-            if (is_sacrifice) {
-                return "!!";
-            }
-            if (getWinChance(scores.nextCP) - getWinChance(scores.prevCP) > 5) {
-                return "!";
-            }
+            if (is_sacrifice) return "!!";
+            if (getWinChance(scores.nextCP) - getWinChance(scores.prevCP) > 5) return "!";
         } else if (is_sacrifice && nextCP > -200) {
             return "!?";
         }

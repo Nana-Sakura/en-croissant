@@ -67,7 +67,8 @@ use crate::{
     },
     fs::{download_file, file_exists, get_file_metadata},
     opening::{
-        get_opening_from_fen, get_opening_from_fens, get_opening_from_name, search_opening_name,
+        get_opening_from_fen, get_opening_from_fens, get_opening_from_name, is_position_in_book,
+        search_opening_name,
     },
 };
 use std::sync::atomic::AtomicBool;
@@ -140,6 +141,7 @@ fn main() {
             get_opening_from_fen,
             get_opening_from_fens,
             get_opening_from_name,
+            is_position_in_book,
             get_players_game_info,
             get_engine_config,
             file_exists,

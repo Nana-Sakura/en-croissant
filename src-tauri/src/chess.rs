@@ -14,8 +14,7 @@ use log::{info, warn};
 use nonzero_ext::*;
 use serde::{Deserialize, Serialize};
 use shakmaty::{
-    fen::Fen, san::SanPlus, uci::UciMove, ByColor, CastlingMode, Chess, Color, EnPassantMode,
-    Position, Role,
+    fen::Fen, san::SanPlus, uci::UciMove, CastlingMode, Chess, Color, EnPassantMode, Position,
 };
 use specta::Type;
 use tauri_specta::Event;
@@ -32,6 +31,7 @@ use crate::{
         parse_fen_and_apply_moves, BaseEngine, EngineLog, EngineOption, EngineReader, GoMode,
     },
     error::Error,
+    opening::position_in_book,
     progress::update_progress,
     AppState,
 };
@@ -462,6 +462,8 @@ pub struct MoveAnalysis {
     best: Vec<BestMoves>,
     novelty: bool,
     is_sacrifice: bool,
+    /// The resulting position is still part of the opening book.
+    book: bool,
 }
 
 #[derive(Deserialize, Debug, Default, Type)]
@@ -518,18 +520,15 @@ pub async fn analyze_game(
         .try_for_each(|(i, m)| -> Result<(), Error> {
             let uci = UciMove::from_ascii(m.as_bytes())?;
             let m = uci.to_move(&chess)?;
-            let previous_pos = chess.clone();
             chess.play_unchecked(m);
-            let current_pos = chess.clone();
-            if !chess.is_game_over() {
-                let prev_eval = naive_eval(&previous_pos);
-                let cur_eval = -naive_eval(&current_pos);
-                fens.push((
-                    Fen::from_position(&current_pos, EnPassantMode::Legal),
-                    options.moves.clone().into_iter().take(i + 1).collect(),
-                    prev_eval > cur_eval + 100,
-                ));
-            }
+            // Terminal positions are kept so that the move that ends the game
+            // still has an entry and therefore gets annotated. They are not
+            // searched, since there is nothing left to evaluate.
+            fens.push((
+                Fen::from_position(&chess, EnPassantMode::Legal),
+                options.moves.clone().into_iter().take(i + 1).collect(),
+                chess.is_game_over(),
+            ));
             Ok(())
         })?;
 
@@ -539,7 +538,7 @@ pub async fn analyze_game(
 
     let mut novelty_found = false;
 
-    for (i, (_, moves, _)) in fens.iter().enumerate() {
+    for (i, (_, moves, is_terminal)) in fens.iter().enumerate() {
         if cancel_flag.load(Ordering::SeqCst) {
             proc.kill().await?;
             state.analysis_cancel_flags.remove(&id);
@@ -554,17 +553,21 @@ pub async fn analyze_game(
             false,
         )?;
 
+        if *is_terminal {
+            analysis.push(MoveAnalysis::default());
+            continue;
+        }
+
         let mut extra_options = uci_options.clone();
-        if !extra_options.iter().any(|x| x.name == "MultiPV") {
+        if let Some(option) = extra_options.iter_mut().find(|x| x.name == "MultiPV") {
+            // Move classification needs the runner-up lines to tell a good
+            // move from an only move, so never go below three lines.
+            let value = option.value.parse::<u32>().unwrap_or(1);
+            option.value = value.max(3).to_string();
+        } else {
             extra_options.push(EngineOption {
                 name: "MultiPV".to_string(),
-                value: "2".to_string(),
-            });
-        } else {
-            extra_options.iter_mut().for_each(|x| {
-                if x.name == "MultiPV" {
-                    x.value = "2".to_string();
-                }
+                value: "3".to_string(),
             });
         }
 
@@ -623,7 +626,8 @@ pub async fn analyze_game(
             type_: "exact".to_string(),
         };
 
-        analysis.is_sacrifice = fens[i].2;
+        analysis.is_sacrifice = false;
+        analysis.book = position_in_book(&fen.to_string());
         if options.annotate_novelties && !novelty_found {
             if let Some(reference) = options.reference_db.clone() {
                 analysis.novelty = !is_position_in_db(
@@ -643,145 +647,6 @@ pub async fn analyze_game(
     update_progress(&state.progress_state, &app, id.clone(), 100.0, true)?;
     state.analysis_cancel_flags.remove(&id);
     Ok(analysis)
-}
-
-fn count_material(position: &Chess) -> i32 {
-    if position.is_checkmate() {
-        return -10000;
-    }
-    let material: ByColor<i32> = position.board().material().map(|p| {
-        p.pawn as i32 * piece_value(Role::Pawn)
-            + p.knight as i32 * piece_value(Role::Knight)
-            + p.bishop as i32 * piece_value(Role::Bishop)
-            + p.rook as i32 * piece_value(Role::Rook)
-            + p.queen as i32 * piece_value(Role::Queen)
-    });
-    if position.turn() == Color::White {
-        material.white - material.black
-    } else {
-        material.black - material.white
-    }
-}
-
-fn piece_value(role: Role) -> i32 {
-    match role {
-        Role::Pawn => 90,
-        Role::Knight => 300,
-        Role::Bishop => 300,
-        Role::Rook => 500,
-        Role::Queen => 1000,
-        _ => 0,
-    }
-}
-
-fn qsearch(position: &Chess, mut alpha: i32, beta: i32) -> i32 {
-    let stand_pat = count_material(position);
-
-    if stand_pat >= beta {
-        return beta;
-    }
-    if alpha < stand_pat {
-        alpha = stand_pat;
-    }
-    let legal_moves = position.legal_moves();
-    let mut captures: Vec<_> = legal_moves.iter().filter(|m| m.is_capture()).collect();
-
-    captures.sort_by(|a, b| {
-        let a_value = piece_value(a.capture().unwrap());
-        let b_value = piece_value(b.capture().unwrap());
-        b_value.cmp(&a_value)
-    });
-
-    for capture in captures {
-        let mut new_position = position.clone();
-        new_position.play_unchecked(*capture);
-        let score = -qsearch(&new_position, -beta, -alpha);
-        if score >= beta {
-            return beta;
-        }
-        if score > alpha {
-            alpha = score;
-        }
-    }
-
-    alpha
-}
-
-fn naive_eval(pos: &Chess) -> i32 {
-    pos.legal_moves()
-        .iter()
-        .map(|mv| {
-            let mut new_position = pos.clone();
-            new_position.play_unchecked(*mv);
-            -qsearch(&new_position, i32::MIN, i32::MAX)
-        })
-        .max()
-        .unwrap_or(i32::MIN)
-}
-
-#[cfg(test)]
-mod tests {
-    use shakmaty::FromSetup;
-
-    use super::*;
-
-    fn pos(fen: &str) -> Chess {
-        let fen: Fen = fen.parse().unwrap();
-        Chess::from_setup(fen.into_setup(), CastlingMode::Chess960).unwrap()
-    }
-
-    #[test]
-    fn eval_start_pos() {
-        assert_eq!(naive_eval(&Chess::default()), 0);
-    }
-
-    #[test]
-    fn eval_scandi() {
-        let position = pos("rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2");
-        assert_eq!(naive_eval(&position), 0);
-    }
-
-    #[test]
-    fn eval_hanging_pawn() {
-        let position = pos("r1bqkbnr/ppp1pppp/2n5/1B1p4/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 3 3");
-        assert_eq!(naive_eval(&position), 90);
-    }
-
-    #[test]
-    fn eval_complex_center() {
-        let position = pos("r1bqkbnr/ppp2ppp/2n5/1B1pp3/4P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 4");
-        assert_eq!(naive_eval(&position), 90);
-    }
-
-    #[test]
-    fn eval_in_check() {
-        let position = pos("r1bqkbnr/ppp2ppp/2B5/3pp3/4P3/5N2/PPPP1PPP/RNBQK2R b KQkq - 0 4");
-        assert_eq!(naive_eval(&position), -90);
-    }
-
-    #[test]
-    fn eval_rook_stack() {
-        let position = pos("rnrq4/8/8/1R6/1R6/1R5K/1Q6/7k w - - 0 1");
-        assert_eq!(naive_eval(&position), 10000);
-    }
-
-    #[test]
-    fn eval_rook_stack2() {
-        let position = pos("rnrq4/8/8/1R6/1Q6/1R5K/1R6/7k w - - 0 1");
-        assert_eq!(naive_eval(&position), 10000);
-    }
-
-    #[test]
-    fn eval_opera_game1() {
-        let position = pos("4kb1r/p2rqppp/5n2/1B2p1B1/4P3/1Q6/PPP2PPP/2K4R w k - 0 14");
-        assert_eq!(naive_eval(&position), -120);
-    }
-
-    #[test]
-    fn eval_opera_game2() {
-        let position = pos("4kb1r/p2rqppp/5n2/1B2p1B1/4P3/1Q6/PPP2PPP/2KR4 b k - 1 14");
-        assert_eq!(naive_eval(&position), 20);
-    }
 }
 
 #[derive(Type, Default, Serialize, Debug)]

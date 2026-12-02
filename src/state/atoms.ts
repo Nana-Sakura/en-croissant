@@ -216,6 +216,15 @@ export const materialDisplayAtom = atomWithStorage<"diff" | "all" | "none">(
     "material-display",
     "diff",
 );
+export const showMoveQualityAtom = atomWithStorage<boolean>("show-move-quality", true, undefined, {
+    getOnInit: true,
+});
+export const moveQualityMinDepthAtom = atomWithStorage<number>(
+    "move-quality-min-depth",
+    16,
+    undefined,
+    { getOnInit: true },
+);
 export const defaultPanelTabAtom = atomWithStorage<"analysis" | "database" | "annotate" | "info">(
     "default-panel-tab",
     "info",

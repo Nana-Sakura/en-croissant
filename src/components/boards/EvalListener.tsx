@@ -14,6 +14,7 @@ import {
   engineProgressFamily,
   enginesAtom,
   firstEngineWithLinesFamily,
+  showMoveQualityAtom,
   tabEngineSettingsFamily,
 } from "@/state/atoms";
 import { getVariationLine } from "@/utils/chess";
@@ -124,6 +125,7 @@ function EngineListener({
   const store = useContext(TreeStateContext)!;
   const setScore = useStore(store, (s) => s.setScore);
   const activeTab = useAtomValue(activeTabAtom);
+  const showMoveQuality = useAtomValue(showMoveQualityAtom);
 
   const [, setProgress] = useAtom(engineProgressFamily({ engine: engine.id, tab: activeTab! }));
 
@@ -165,8 +167,8 @@ function EngineListener({
           });
           const shouldSetScore =
             firstEngineWithLines === engine.id || firstEngineWithLines === null;
-          if (shouldSetScore) {
-            setScore(ev[0].score);
+          if (shouldSetScore && !threat) {
+            setScore(ev[0].score, ev[0].depth);
           }
         });
       }
@@ -218,6 +220,16 @@ function EngineListener({
               name: s.name,
               value: s.value?.toString() || "",
             })) ?? [];
+          // Move quality is graded against the engine's candidate lines, so a
+          // single PV is not enough when the feature is enabled.
+          if (showMoveQuality) {
+            const multipv = options.findIndex((o) => o.name === "MultiPV");
+            if (multipv >= 0) {
+              options[multipv].value = String(Math.max(3, Number(options[multipv].value) || 1));
+            } else {
+              options.push({ name: "MultiPV", value: "3" });
+            }
+          }
           getBestMoves(activeTab!, settings.go, {
             moves: searchingMoves,
             fen: searchingFen,
@@ -252,6 +264,7 @@ function EngineListener({
       getBestMoves,
       setEngineVariation,
       engine,
+      showMoveQuality,
     ],
   );
   return null;

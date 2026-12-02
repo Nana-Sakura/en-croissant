@@ -45,6 +45,7 @@ import {
   moveInputAtom,
   moveMethodAtom,
   moveNotationTypeAtom,
+  moveQualityMinDepthAtom,
   nativeBarAtom,
   pieceAnimationAtom,
   practiceAutoDifficultyAtom,
@@ -54,6 +55,7 @@ import {
   showConsecutiveArrowsAtom,
   showCoordinatesAtom,
   showDestsAtom,
+  showMoveQualityAtom,
   showVariationArrowsAtom,
   snapArrowsAtom,
   spellCheckAtom,
@@ -72,6 +74,7 @@ import FontSizeSlider from "./FontSizeSlider";
 import KeybindInput from "./KeybindInput";
 import PiecesSelect from "./PiecesSelect";
 import RepertoireMinGamesSetting from "./RepertoireMinGamesSetting";
+import SettingsNumberInput from "./SettingsNumberInput";
 import classes from "./SettingsPage.module.css";
 import SettingsSwitch from "./SettingsSwitch";
 import SoundSelect from "./SoundSelect";
@@ -204,6 +207,22 @@ export default function Page() {
         description: t("Settings.MoveHighlight.Desc"),
         keywords: ["highlight", "last move"],
         render: () => <SettingsSwitch atom={moveHighlightAtom} />,
+      },
+      {
+        id: "move-quality",
+        category: "board",
+        title: t("Settings.MoveQuality"),
+        description: t("Settings.MoveQuality.Desc"),
+        keywords: ["quality", "blunder", "mistake", "brilliant", "review", "engine"],
+        render: () => <SettingsSwitch atom={showMoveQualityAtom} />,
+      },
+      {
+        id: "move-quality-min-depth",
+        category: "board",
+        title: t("Settings.MoveQualityMinDepth"),
+        description: t("Settings.MoveQualityMinDepth.Desc"),
+        keywords: ["quality", "depth", "engine", "noise"],
+        render: () => <SettingsNumberInput atom={moveQualityMinDepthAtom} min={4} max={30} />,
       },
       {
         id: "arrows",

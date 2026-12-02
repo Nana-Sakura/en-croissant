@@ -17,14 +17,18 @@ import { makeSan, parseSan } from "chessops/san";
 import { commands, type Outcome, type Score, type Token } from "@/bindings";
 import { ANNOTATION_INFO, isBasicAnnotation, NAG_INFO } from "./annotation";
 import { parseSanOrUci, positionFromFen } from "./chessops";
+import type { MoveEvaluation } from "./classification";
 import { harmonicMean, isPrefix, mean } from "./misc";
-import { formatScore, getAccuracy, getCPLoss, INITIAL_SCORE } from "./score";
+import { type GamePhase, getGamePhases, phaseAtPly } from "./phase";
+import { estimatePerformanceRating } from "./performance";
+import { formatScore, getAccuracy, getCPLoss, getTerminalScore, INITIAL_SCORE } from "./score";
 import {
     createNode,
     defaultTree,
     type GameHeaders,
     type TreeNode,
     type TreeState,
+    treeIteratorMainLine,
 } from "./treeReducer";
 import { unwrap } from "./unwrap";
 
@@ -41,6 +45,7 @@ export interface MoveAnalysis {
     best: BestMoves[];
     novelty: boolean;
     is_sacrifice: boolean;
+    book?: boolean;
 }
 
 // copied from chessops
@@ -592,7 +597,7 @@ type ColorMap<T> = {
     [key in Color]: T;
 };
 
-export function getGameStats(root: TreeNode) {
+export function getGameStats(root: TreeNode, headers?: GameHeaders) {
     const whiteAnnotations = {
         "??": 0,
         "?": 0,
@@ -600,6 +605,7 @@ export function getGameStats(root: TreeNode) {
         "!!": 0,
         "!": 0,
         "!?": 0,
+        "⊗": 0,
     };
 
     const blackAnnotations = {
@@ -609,59 +615,125 @@ export function getGameStats(root: TreeNode) {
         "!!": 0,
         "!": 0,
         "!?": 0,
+        "⊗": 0,
     };
 
-    if (root.children.length === 0) {
-        return {
-            whiteCPL: 0,
-            blackCPL: 0,
-            whiteAccuracy: 0,
-            blackAccuracy: 0,
-            whiteAnnotations,
-            blackAnnotations,
-        };
-    }
+    let whiteBook = 0;
+    let blackBook = 0;
+    const positiveMoveCounts = {
+        white: { best: 0, excellent: 0, good: 0 },
+        black: { best: 0, excellent: 0, good: 0 },
+    };
 
-    let prevScore: Score = root.score ?? INITIAL_SCORE;
-    const cplosses: ColorMap<number[]> = {
-        white: [],
-        black: [],
+    const mainline = Array.from(treeIteratorMainLine(root), ({ node }) => node);
+    // A generated report supplies the engine counts for the whole main line.
+    const hasReport = mainline.some((node) => node.reportQuality !== undefined);
+    const boards = mainline.map((node) => positionFromFen(node.fen)[0]);
+    const phases = getGamePhases(boards);
+    const cplosses: ColorMap<number[]> = { white: [], black: [] };
+    const accuracies: ColorMap<number[]> = { white: [], black: [] };
+    const performanceMoves: ColorMap<MoveEvaluation[]> = { white: [], black: [] };
+    const phaseScores: Record<GamePhase, ColorMap<number[]>> = {
+        opening: { white: [], black: [] },
+        middlegame: { white: [], black: [] },
+        endgame: { white: [], black: [] },
     };
-    const accuracies: ColorMap<number[]> = {
-        white: [],
-        black: [],
-    };
-    let node = root;
-    while (node.children.length > 0) {
-        node = node.children[0];
-        for (const annotation of node.annotations) {
-            if (isBasicAnnotation(annotation)) {
-                if (node.halfMoves % 2 === 1) {
-                    whiteAnnotations[annotation]++;
-                } else {
-                    blackAnnotations[annotation]++;
-                }
-            }
-        }
+
+    for (let ply = 1; ply < mainline.length; ply++) {
+        const node = mainline[ply];
+        const parent = mainline[ply - 1];
         const color = node.halfMoves % 2 === 1 ? "white" : "black";
-        if (node.score) {
-            cplosses[color].push(getCPLoss(prevScore.value, node.score.value, color));
-            accuracies[color].push(getAccuracy(prevScore.value, node.score.value, color));
-            prevScore = node.score;
+        const glyphs = node.annotations.filter(isBasicAnnotation);
+        for (const glyph of glyphs) {
+            (color === "white" ? whiteAnnotations : blackAnnotations)[glyph]++;
         }
+        const quality = hasReport ? node.reportQuality : node.engineQuality;
+        const isBook = hasReport ? quality === "book" : node.book;
+        if (isBook) {
+            if (color === "white") whiteBook++;
+            else blackBook++;
+        } else if (
+            glyphs.length === 0 &&
+            (quality === "best" || quality === "excellent" || quality === "good")
+        ) {
+            positiveMoveCounts[color][quality]++;
+        }
+
+        if (
+            node.reportEvaluation &&
+            !node.book &&
+            node.reportQuality !== "book" &&
+            node.reportQuality !== "forced" &&
+            (node.reportDepth === undefined || node.reportDepth >= 12)
+        ) {
+            performanceMoves[color].push(node.reportEvaluation);
+        }
+
+        let evaluation = node.reportEvaluation;
+        // Legacy reports and live analysis have only the position evaluations.
+        if (evaluation === undefined) {
+            const before =
+                parent.score?.value ??
+                (ply === 1 && parent.fen === INITIAL_FEN ? INITIAL_SCORE.value : null);
+            const after = getTerminalScore(boards[ply]) ?? node.score?.value;
+            if (before && after) evaluation = { best: before, played: after };
+        }
+        if (!evaluation) continue;
+
+        const { best, played } = evaluation;
+        const accuracy = getAccuracy(best, played, color);
+        cplosses[color].push(getCPLoss(best, played, color));
+        accuracies[color].push(accuracy);
+        phaseScores[phaseAtPly(phases, ply)][color].push(accuracy);
     }
-    const whiteCPL = mean(cplosses.white);
-    const blackCPL = mean(cplosses.black);
-    const whiteAccuracy = harmonicMean(accuracies.white);
-    const blackAccuracy = harmonicMean(accuracies.black);
+    const whiteCPL = cplosses.white.length ? mean(cplosses.white) : 0;
+    const blackCPL = cplosses.black.length ? mean(cplosses.black) : 0;
+    const whiteAccuracy = accuracies.white.length ? harmonicMean(accuracies.white) : 0;
+    const blackAccuracy = accuracies.black.length ? harmonicMean(accuracies.black) : 0;
+    const phaseAccuracy = (phase: GamePhase, color: Color) => {
+        const scores = phaseScores[phase][color];
+        if (scores.length === 0) return null;
+        // Smooth the reciprocal near zero so a single error cannot dominate a short phase.
+        if (scores.length === 1) return { accuracy: scores[0], moves: 1 };
+        const smoothedHarmonic = harmonicMean(scores.map((score) => score + 15)) - 15;
+        return { accuracy: (mean(scores) + smoothedHarmonic) / 2, moves: scores.length };
+    };
 
     return {
         whiteCPL,
         blackCPL,
         whiteAccuracy,
         blackAccuracy,
+        phases,
+        phaseAccuracy: {
+            opening: {
+                white: phaseAccuracy("opening", "white"),
+                black: phaseAccuracy("opening", "black"),
+            },
+            middlegame: {
+                white: phaseAccuracy("middlegame", "white"),
+                black: phaseAccuracy("middlegame", "black"),
+            },
+            endgame: {
+                white: phaseAccuracy("endgame", "white"),
+                black: phaseAccuracy("endgame", "black"),
+            },
+        },
+        whiteEstimatedRating: estimatePerformanceRating({
+            moves: performanceMoves.white,
+            color: "white",
+            ownElo: headers?.white_elo,
+        }),
+        blackEstimatedRating: estimatePerformanceRating({
+            moves: performanceMoves.black,
+            color: "black",
+            ownElo: headers?.black_elo,
+        }),
+        whiteBook,
+        blackBook,
         whiteAnnotations,
         blackAnnotations,
+        positiveMoveCounts,
     };
 }
 

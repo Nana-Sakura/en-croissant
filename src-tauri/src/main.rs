@@ -37,6 +37,7 @@ use sysinfo::SystemExt;
 use tauri::{Emitter, Manager, Window};
 use tauri_plugin_log::{Target, TargetKind};
 
+use crate::chess::training::analyze_training_positions;
 use crate::chess::{
     analyze_game, cancel_analysis, get_engine_config, get_engine_logs, kill_engine, kill_engines,
     stop_engine,
@@ -67,8 +68,8 @@ use crate::{
     },
     fs::{download_file, file_exists, get_file_metadata},
     opening::{
-        get_opening_from_fen, get_opening_from_fens, get_opening_from_name, is_position_in_book,
-        search_opening_name,
+        get_opening_from_fen, get_opening_from_fens, get_opening_from_name,
+        inspect_training_openings, is_position_in_book, search_opening_name,
     },
 };
 use std::sync::atomic::AtomicBool;
@@ -86,6 +87,7 @@ pub struct AppState {
 
     engine_processes: DashMap<(String, String), Arc<tokio::sync::Mutex<EngineProcess>>>,
     analysis_cancel_flags: DashMap<String, Arc<AtomicBool>>,
+    training_search_cache: Mutex<chess::training::TrainingSearchCache>,
     auth: AuthState,
     game_manager: GameManager,
     progress_state: ProgressStore,
@@ -130,6 +132,7 @@ fn main() {
             vision::recognize_chess_image,
             get_best_moves,
             analyze_game,
+            analyze_training_positions,
             cancel_analysis,
             stop_engine,
             kill_engine,
@@ -142,6 +145,7 @@ fn main() {
             get_opening_from_fens,
             get_opening_from_name,
             is_position_in_book,
+            inspect_training_openings,
             get_players_game_info,
             get_engine_config,
             file_exists,

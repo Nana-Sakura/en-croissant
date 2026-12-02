@@ -1,3 +1,5 @@
+pub mod training;
+
 use std::{
     fmt::Display,
     path::PathBuf,

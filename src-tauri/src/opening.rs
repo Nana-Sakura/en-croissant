@@ -1,8 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use log::info;
 use serde::{Deserialize, Serialize};
-use shakmaty::{fen::Fen, san::San, Chess, EnPassantMode, Position, Setup};
+use shakmaty::{fen::Fen, san::San, uci::UciMove, Chess, EnPassantMode, Position, Setup};
 
 use lazy_static::lazy_static;
 use specta::Type;
@@ -106,6 +106,52 @@ pub fn is_position_in_book(fen: &str) -> bool {
     position_in_book(fen)
 }
 
+#[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainingOpening {
+    book_plies: u32,
+    pub(crate) departure_ply: Option<u32>,
+    opening: Option<String>,
+}
+
+pub(crate) fn inspect_training_opening(moves: &[String]) -> Option<TrainingOpening> {
+    if moves.is_empty() {
+        return None;
+    }
+    let mut position = Chess::default();
+    let mut result = TrainingOpening {
+        book_plies: 0,
+        departure_ply: None,
+        opening: None,
+    };
+    // A position match also recognizes transpositions into established lines.
+    for (index, played) in moves.iter().take(80).enumerate() {
+        let played = played.parse::<UciMove>().ok()?.to_move(&position).ok()?;
+        position.play_unchecked(played);
+        let ply = index as u32 + 1;
+        let key = position_key(&position);
+        if !OPENING_BOOK.contains(&key) {
+            result.departure_ply = Some(ply);
+            break;
+        }
+        result.book_plies = ply;
+        if let Some(opening) = NAMED_OPENING_POSITIONS.get(&key) {
+            result.opening = Some((*opening).to_owned());
+        }
+    }
+    Some(result)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn inspect_training_openings(games: Vec<Vec<String>>) -> Vec<Option<TrainingOpening>> {
+    games
+        .iter()
+        .take(100)
+        .map(|moves| inspect_training_opening(moves))
+        .collect()
+}
+
 pub fn get_opening_from_setup(setup: Setup) -> Result<String, Error> {
     OPENINGS
         .iter()
@@ -148,6 +194,17 @@ pub async fn search_opening_name(query: String) -> Result<Vec<OutOpening>, Error
 }
 
 lazy_static! {
+    static ref NAMED_OPENING_POSITIONS: HashMap<String, &'static str> = {
+        let mut positions = HashMap::new();
+        for opening in OPENINGS.iter().filter(|opening| opening.pgn.is_some()) {
+            if let Ok(fen) = Fen::try_from_setup(opening.setup.clone()) {
+                if let Some(key) = opening_key(&fen.to_string()) {
+                    positions.entry(key).or_insert(opening.name.as_str());
+                }
+            }
+        }
+        positions
+    };
     static ref OPENINGS: Vec<Opening> = {
         info!("Initializing openings table...");
 
@@ -257,5 +314,19 @@ mod tests {
         ));
         // A random endgame is not.
         assert!(!position_in_book("8/8/8/8/8/8/8/K6k w - - 0 1"));
+    }
+
+    #[test]
+    fn training_opening_stops_at_the_first_departure() {
+        let moves = ["e2e4", "e7e5", "e1e2", "a7a6", "e2e1"].map(str::to_owned);
+        let report = inspect_training_opening(&moves).unwrap();
+        assert_eq!(report.book_plies, 3);
+        assert_eq!(report.departure_ply, Some(4));
+        assert_eq!(report.opening.as_deref(), Some("Bongcloud Attack"));
+        assert_eq!(
+            inspect_training_opening(&moves[..3]).unwrap().departure_ply,
+            None
+        );
+        assert!(inspect_training_opening(&["e2e5".into()]).is_none());
     }
 }

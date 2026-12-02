@@ -37,6 +37,14 @@ async analyzeGame(id: string, engine: string, goMode: GoMode, options: AnalysisO
     else return { status: "error", error: e  as any };
 }
 },
+async analyzeTrainingPositions(id: string, engine: string, games: TrainingGameInput[], reuseSearches: boolean | null) : Promise<Result<TrainingAnalysis, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("analyze_training_positions", { id, engine, games, reuseSearches }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async cancelAnalysis(id: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("cancel_analysis", { id }) };
@@ -114,6 +122,9 @@ async getOpeningFromFens(fens: string[]) : Promise<Result<string, string>> {
 },
 async isPositionInBook(fen: string) : Promise<boolean> {
     return await TAURI_INVOKE("is_position_in_book", { fen });
+},
+async inspectTrainingOpenings(games: string[][]) : Promise<(TrainingOpening | null)[]> {
+    return await TAURI_INVOKE("inspect_training_openings", { games });
 },
 async getOpeningFromName(name: string) : Promise<Result<string, string>> {
     try {
@@ -585,6 +596,16 @@ export type TimeControl = { initialTime: bigint; increment: bigint }
 export type Token = { type: "ParenOpen" } | { type: "ParenClose" } | { type: "Comment"; value: string } | { type: "San"; value: string } | { type: "Header"; value: { tag: string; value: string } } | { type: "Nag"; value: string } | { type: "Outcome"; value: string }
 export type TournamentQuery = { options: QueryOptions<TournamentSort>; name: string | null }
 export type TournamentSort = "name" | "games_count"
+export type TrainingAnalysis = { status: TrainingStatus; screened: number; screenedGames: number; screenedBest: number; screenedNearBest: number; screenedMoves: TrainingScreenedMove[]; reusedSearches?: number | null; shortlisted: number; reviewed: number; findings: TrainingFinding[] }
+export type TrainingCandidate = { ply: number; kind: TrainingCandidateKind }
+export type TrainingCandidateKind = "longThink" | "quick" | "ordinary"
+export type TrainingFinding = { gameIndex: number; ply: number; kind: TrainingFindingKind; loss: number; depth: number; bestLine: string[]; playedLine: string[] }
+export type TrainingFindingKind = "loss" | "nearBest"
+export type TrainingGameInput = { moves: string[]; candidates: TrainingCandidate[] }
+export type TrainingOpening = { bookPlies: number; departurePly: number | null; opening: string | null }
+export type TrainingScreenedMove = { gameIndex: number; ply: number; quality: TrainingScreenedQuality }
+export type TrainingScreenedQuality = "best" | "nearBest" | "other"
+export type TrainingStatus = "complete" | "cancelled" | "timeLimit" | "engineError"
 /**
  * Represents a UCI option definition.
  */

@@ -25,6 +25,7 @@ import { info } from "@tauri-apps/plugin-log";
 import { useAtom } from "jotai";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useSWRConfig } from "swr";
 import type { DatabaseInfo } from "@/bindings";
 import { commands, events } from "@/bindings";
 import { databaseConversionStateAtom, storedDatabasesDirAtom } from "@/state/atoms";
@@ -32,6 +33,7 @@ import { downloadChessCom } from "@/utils/chess.com/api";
 import { getDatabases, query_games } from "@/utils/db";
 import { capitalize } from "@/utils/format";
 import { downloadLichess } from "@/utils/lichess/api";
+import type { TrainingSource } from "@/utils/trainingReview";
 import { unwrap } from "@/utils/unwrap";
 import LichessLogo from "./LichessLogo";
 
@@ -65,6 +67,7 @@ export function AccountCard({
   token,
 }: AccountCardProps) {
   const { t } = useTranslation();
+  const { mutate } = useSWRConfig();
   const items = stats.map((stat) => {
     let color = "gray.5";
     let DiffIcon: React.FC<IconProps> = IconArrowRight;
@@ -127,6 +130,12 @@ export function AccountCard({
         filename,
         null,
       ),
+    );
+    void mutate(
+      (key) =>
+        Array.isArray(key) &&
+        key[0] === "training-review" &&
+        (key[1] as TrainingSource[]).some(({ file }) => file === dbPath),
     );
     events.progressEvent.emit({
       id: `${type}_${title}`,

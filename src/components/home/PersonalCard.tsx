@@ -32,6 +32,7 @@ import FideInfo from "../databases/FideInfo";
 import OpeningsPanel, { type OpeningSource } from "./PersonalCardPanels/OpeningsPanel";
 import OverviewPanel from "./PersonalCardPanels/OverviewPanel";
 import RatingsPanel from "./PersonalCardPanels/RatingsPanel";
+import TrainingPanel from "./PersonalCardPanels/TrainingPanel";
 
 function PersonalPlayerCard({
   name,
@@ -51,6 +52,8 @@ function PersonalPlayerCard({
   const activeTab = useStore(store, (s) => s.players.activeTab);
   const setActiveTab = useStore(store, (s) => s.setPlayersActiveTab);
 
+  const canReviewTraining = Boolean(setName) && !isDatabase;
+  const visibleTab = activeTab === "training" && !canReviewTraining ? "overview" : activeTab;
   const [opened, setOpened] = useState(false);
   const { data: fideMatch } = useSWRImmutable(
     isDatabase ? ["fide-profile", name] : null,
@@ -151,7 +154,7 @@ function PersonalPlayerCard({
         className={classes.tabs}
         mt="xs"
         keepMounted={false}
-        value={activeTab}
+        value={visibleTab}
         onChange={(v) => setActiveTab(v as DatabaseViewStore["players"]["activeTab"])}
         variant="outline"
         flex={1}
@@ -165,6 +168,7 @@ function PersonalPlayerCard({
           <Tabs.Tab value="overview">{t("Home.Personal.Overview")}</Tabs.Tab>
           <Tabs.Tab value="ratings">{t("Home.Personal.Ratings")}</Tabs.Tab>
           <Tabs.Tab value="openings">{t("Home.Personal.Openings")}</Tabs.Tab>
+          {canReviewTraining && <Tabs.Tab value="training">{t("Home.Training.Title")}</Tabs.Tab>}
         </Tabs.List>
         <Tabs.Panel value="overview" className={classes.panel}>
           <ScrollArea
@@ -191,6 +195,13 @@ function PersonalPlayerCard({
             <RatingsPanel playerName={name} info={info} isDatabase={isDatabase} />
           </ScrollArea>
         </Tabs.Panel>
+        {canReviewTraining && (
+          <Tabs.Panel value="training" className={classes.panel}>
+            <ScrollArea h="100%" type="auto" offsetScrollbars="y" scrollbarSize={6}>
+              <TrainingPanel sources={openingSources ?? []} />
+            </ScrollArea>
+          </Tabs.Panel>
+        )}
       </Tabs>
     </Paper>
   );

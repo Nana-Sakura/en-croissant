@@ -26,3 +26,9 @@ test("keeps lichess buckets for clock controls", () => {
     expect(getTimeControl("Lichess", "600+0")).toBe("rapid");
     expect(getTimeControl("Lichess", "1800+0")).toBe("classical");
 });
+
+test("does not fall back to rapid for an unrecognized or empty clock", () => {
+    for (const invalid of ["", "?", "600+bad", "600+5+30", "40/7200:3600", "0+0"]) {
+        expect(getTimeControl("Chess.com", invalid)).toBe("unknown");
+    }
+});

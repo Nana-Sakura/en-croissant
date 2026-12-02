@@ -690,7 +690,7 @@ fn build_game_order_clause(query_options: &QueryOptions<GameSort>) -> String {
 
     let col = match query_options.sort {
         GameSort::Id => "id",
-        GameSort::Date => "utc_timestamp",
+        GameSort::Date => return format!("ORDER BY utc_timestamp {dir}, id {dir}"),
         GameSort::WhiteElo => "white_rating",
         GameSort::BlackElo => "black_rating",
         GameSort::AverageElo => {
@@ -1508,6 +1508,22 @@ pub async fn merge_players(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_pagination_orders_games_with_identical_timestamps_by_id() {
+        let db = Connection::open_in_memory().unwrap();
+        let order = build_game_order_clause(&QueryOptions {
+            sort: GameSort::Date,
+            direction: SortDirection::Desc,
+            ..Default::default()
+        });
+        let query = format!(
+            "SELECT id FROM (VALUES (1, '2026-01-01'), (3, '2026-01-01'), (2, '2026-01-02'))
+             AS games(id, utc_timestamp) {order} LIMIT 1 OFFSET 1"
+        );
+        let id: i64 = db.query_row(&query, [], |row| row.get(0)).unwrap();
+        assert_eq!(id, 3);
+    }
 
     #[test]
     fn game_ids_survive_checkpoints_reopening_and_compaction() {

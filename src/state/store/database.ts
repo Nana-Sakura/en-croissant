@@ -15,7 +15,7 @@ export interface DatabaseViewStore {
     players: {
         query: PlayerQuery;
         selectedPlayer?: string;
-        activeTab: "overview" | "ratings" | "openings";
+        activeTab: "overview" | "ratings" | "openings" | "training";
     };
     tournaments: {
         query: TournamentQuery;

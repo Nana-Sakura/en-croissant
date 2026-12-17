@@ -21,7 +21,14 @@ import type { MoveEvaluation } from "./classification";
 import { harmonicMean, isPrefix, mean } from "./misc";
 import { type GamePhase, getGamePhases, phaseAtPly } from "./phase";
 import { estimatePerformanceRating } from "./performance";
-import { formatScore, getAccuracy, getCPLoss, getTerminalScore, INITIAL_SCORE } from "./score";
+import {
+    formatScore,
+    getAccuracy,
+    getCPLoss,
+    getTerminalScore,
+    INITIAL_SCORE,
+    resolveMateScore,
+} from "./score";
 import {
     createNode,
     defaultTree,
@@ -618,6 +625,9 @@ export function getGameStats(root: TreeNode, headers?: GameHeaders) {
         "⊗": 0,
     };
 
+    const mainline = Array.from(treeIteratorMainLine(root), ({ node }) => node);
+    const totalMoves = mainline.length - 1;
+    let evaluatedMoves = 0;
     let whiteBook = 0;
     let blackBook = 0;
     const positiveMoveCounts = {
@@ -625,7 +635,6 @@ export function getGameStats(root: TreeNode, headers?: GameHeaders) {
         black: { best: 0, excellent: 0, good: 0 },
     };
 
-    const mainline = Array.from(treeIteratorMainLine(root), ({ node }) => node);
     // A generated report supplies the engine counts for the whole main line.
     const hasReport = mainline.some((node) => node.reportQuality !== undefined);
     const boards = mainline.map((node) => positionFromFen(node.fen)[0]);
@@ -639,9 +648,19 @@ export function getGameStats(root: TreeNode, headers?: GameHeaders) {
         endgame: { white: [], black: [] },
     };
 
+    function positionScore(ply: number) {
+        const node = mainline[ply];
+        const value = node.score?.value;
+        if (value?.type === "mate" && value.value === 0) {
+            const resolved = resolveMateScore(value, node.fen);
+            return resolved.value === 0 ? null : resolved;
+        }
+        return getTerminalScore(boards[ply]) ?? value;
+    }
+    let previous = !root.score && root.fen === INITIAL_FEN ? INITIAL_SCORE.value : positionScore(0);
+
     for (let ply = 1; ply < mainline.length; ply++) {
         const node = mainline[ply];
-        const parent = mainline[ply - 1];
         const color = node.halfMoves % 2 === 1 ? "white" : "black";
         const glyphs = node.annotations.filter(isBasicAnnotation);
         for (const glyph of glyphs) {
@@ -669,15 +688,15 @@ export function getGameStats(root: TreeNode, headers?: GameHeaders) {
             performanceMoves[color].push(node.reportEvaluation);
         }
 
+        const after = positionScore(ply);
+        if (node.reportEvaluation || after) evaluatedMoves++;
         let evaluation = node.reportEvaluation;
-        // Legacy reports and live analysis have only the position evaluations.
-        if (evaluation === undefined) {
-            const before =
-                parent.score?.value ??
-                (ply === 1 && parent.fen === INITIAL_FEN ? INITIAL_SCORE.value : null);
-            const after = getTerminalScore(boards[ply]) ?? node.score?.value;
-            if (before && after) evaluation = { best: before, played: after };
+        // Missing positions break the comparison chain. A report's explicit
+        // null also prevents live scores from filling a gap in that report.
+        if (evaluation === undefined && previous && after) {
+            evaluation = { best: previous, played: after };
         }
+        previous = after;
         if (!evaluation) continue;
 
         const { best, played } = evaluation;
@@ -700,6 +719,8 @@ export function getGameStats(root: TreeNode, headers?: GameHeaders) {
     };
 
     return {
+        totalMoves,
+        evaluatedMoves,
         whiteCPL,
         blackCPL,
         whiteAccuracy,

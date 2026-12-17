@@ -1,13 +1,16 @@
 import {
-  Grid,
+  Badge,
+  ThemeIcon,
+  Tooltip,
+  Button,
   Group,
   Paper,
+  Progress,
   ScrollArea,
+  SimpleGrid,
   Stack,
   Table,
   Text,
-  ThemeIcon,
-  Tooltip,
 } from "@mantine/core";
 import {
   IconAlertCircle,
@@ -19,13 +22,13 @@ import {
   IconRosetteDiscountCheck,
   IconSparkles,
   IconThumbUp,
+  IconRefresh,
   IconZoomCheck,
 } from "@tabler/icons-react";
 import type { Color } from "chessops";
-import cx from "clsx";
 import equal from "fast-deep-equal";
 import { useAtom, useAtomValue } from "jotai";
-import React, { memo, useCallback, useContext, useMemo } from "react";
+import { memo, useCallback, useContext, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
 import { commands } from "@/bindings";
@@ -35,9 +38,9 @@ import { TreeStateContext } from "@/components/common/TreeStateContext";
 import { activeTabAtom, currentReportModalOpenAtom } from "@/state/atoms";
 import { ANNOTATION_INFO } from "@/utils/annotation";
 import { getGameStats, getMainLine } from "@/utils/chess";
+
 import { QUALITY_INFO } from "@/utils/classification";
 import { GAME_PHASES } from "@/utils/phase";
-import classes from "./AnalysisPanel.module.css";
 import ReportModal from "./ReportModal";
 
 function ReportPanel() {
@@ -54,6 +57,20 @@ function ReportPanel() {
   const setInProgress = useStore(store, (s) => s.setReportInProgress);
 
   const stats = useMemo(() => getGameStats(root, headers), [root, headers]);
+
+  const hasMoves = stats.totalMoves > 0;
+  const hasScores = stats.evaluatedMoves > 0;
+  const compact = hasScores && !inProgress;
+  const action =
+    hasScores && stats.evaluatedMoves === stats.totalMoves
+      ? t("Board.Analysis.Regenerate")
+      : t("Board.Analysis.GenerateReport");
+  const hasAnnotations =
+    Object.values(stats.whiteAnnotations).some(Boolean) ||
+    Object.values(stats.blackAnnotations).some(Boolean) ||
+    stats.whiteBook > 0 ||
+    stats.blackBook > 0 ||
+    Object.values(stats.positiveMoveCounts).some((counts) => Object.values(counts).some(Boolean));
 
   const handleCancel = useCallback(() => {
     commands.cancelAnalysis(`report_${activeTab}`);
@@ -77,59 +94,78 @@ function ReportPanel() {
         closeReportingMode={closeReportingMode}
         setInProgress={setInProgress}
       />
-      <Stack mb="lg" gap="0.4rem" mr="xs">
-        <ProgressButton
-          id={`report_${activeTab}`}
-          redoable
-          disabled={root.children.length === 0}
-          leftIcon={<IconZoomCheck size="0.875rem" />}
-          onClick={openReportingMode}
-          onCancel={handleCancel}
-          initInstalled={false}
-          labels={{
-            action: t("Board.Analysis.GenerateReport"),
-            completed: t("Board.Analysis.ReportGenerated"),
-            inProgress: t("Board.Analysis.GeneratingReport"),
-          }}
-          inProgress={inProgress}
-          setInProgress={setInProgress}
-        />
-
-        {stats.whiteAccuracy > 0 && stats.blackAccuracy > 0 && (
-          <Group grow>
-            <AccuracyCard
-              color={t("Common.WHITE")}
-              accuracy={stats.whiteAccuracy}
-              cpl={stats.whiteCPL}
-              elo={stats.whiteEstimatedRating}
+      <Stack mb="lg" gap="xs" mr="xs">
+        <Group justify="space-between" gap={4}>
+          {compact && (
+            <Text size="xs" c="dimmed">
+              {t("Board.Analysis.Coverage", {
+                evaluated: stats.evaluatedMoves,
+                total: stats.totalMoves,
+              })}
+            </Text>
+          )}
+          <div style={{ width: compact ? "auto" : "100%" }}>
+            <ProgressButton
+              compact={compact}
+              id={`report_${activeTab}`}
+              redoable
+              disabled={!hasMoves}
+              leftIcon={compact ? <IconRefresh size={14} /> : <IconZoomCheck size={14} />}
+              onClick={openReportingMode}
+              onCancel={handleCancel}
+              initInstalled={false}
+              labels={{
+                action,
+                completed: action,
+                inProgress: t("Board.Analysis.GeneratingReport"),
+              }}
+              inProgress={inProgress}
+              setInProgress={setInProgress}
             />
-            <AccuracyCard
-              color={t("Common.BLACK")}
-              accuracy={stats.blackAccuracy}
-              cpl={stats.blackCPL}
-              elo={stats.blackEstimatedRating}
-            />
-          </Group>
+          </div>
+        </Group>
+        {hasScores && (
+          <SimpleGrid cols={2} spacing="xs">
+            {(["white", "black"] as const).map((side) => (
+              <AccuracyCard
+                key={side}
+                side={side}
+                accuracy={
+                  GAME_PHASES.some((phase) => stats.phaseAccuracy[phase][side])
+                    ? stats[`${side}Accuracy`]
+                    : null
+                }
+                cpl={stats[`${side}CPL`]}
+                elo={stats[`${side}EstimatedRating`]}
+              />
+            ))}
+          </SimpleGrid>
         )}
 
         <PhaseAccuracy stats={stats.phaseAccuracy} />
 
-        <Paper withBorder p="md">
-          <EvalChart
-            phases={stats.phases}
-            isAnalysing={inProgress}
-            startAnalysis={openReportingMode}
-          />
-        </Paper>
+        {hasScores || inProgress ? (
+          <Paper withBorder p="sm">
+            <EvalChart phases={stats.phases} isAnalysing={inProgress} />
+          </Paper>
+        ) : (
+          <Paper withBorder p="lg">
+            <Stack align="center" gap="xs" c="dimmed">
+              <IconZoomCheck size={32} aria-hidden />
+              <Text size="sm" ta="center">
+                {t("Board.Analysis.ReportHint")}
+              </Text>
+            </Stack>
+          </Paper>
+        )}
 
-        <GameStats {...stats} />
+        {(hasScores || hasAnnotations) && <GameStats {...stats} />}
       </Stack>
     </ScrollArea>
   );
 }
 
 type Stats = ReturnType<typeof getGameStats>;
-
 function PhaseAccuracy({ stats }: { stats: Stats["phaseAccuracy"] }) {
   const { t } = useTranslation();
   if (!GAME_PHASES.some((phase) => stats[phase].white || stats[phase].black)) return null;
@@ -263,32 +299,49 @@ const GameStats = memo(
     };
 
     return (
-      <Paper withBorder>
-        <Grid columns={12} align="center" p="md">
-          <MoveCountRow
-            icon={<IconBook size="1rem" aria-hidden="true" />}
-            label={t("Annotate.Book")}
-            color={QUALITY_INFO.book.color}
-            white={whiteBook}
-            black={blackBook}
-          />
-          {annotationRow("!!")}
-          {annotationRow("!")}
-          {POSITIVE_MOVE_ROWS.map(({ quality, Icon }) => {
-            const { color, translationKey } = QUALITY_INFO[quality];
-            return (
-              <MoveCountRow
-                key={quality}
-                icon={<Icon size="1rem" aria-hidden="true" />}
-                label={t(`Annotate.${translationKey}`)}
-                color={color}
-                white={positiveMoveCounts.white[quality]}
-                black={positiveMoveCounts.black[quality]}
-              />
-            );
-          })}
-          {(["!?", "?!", "?", "??", "⊗"] as const).map(annotationRow)}
-        </Grid>
+      <Paper withBorder px="xs" py={4}>
+        <Table
+          verticalSpacing={3}
+          horizontalSpacing={4}
+          aria-label={t("Board.Analysis.MoveQuality")}
+        >
+          <Table.Thead>
+            <Table.Tr>
+              <Table.Th>{t("Board.Analysis.MoveQuality")}</Table.Th>
+              <Table.Th ta="center" w="23%">
+                {t("Common.WHITE")}
+              </Table.Th>
+              <Table.Th ta="center" w="23%">
+                {t("Common.BLACK")}
+              </Table.Th>
+            </Table.Tr>
+          </Table.Thead>
+          <Table.Tbody>
+            <MoveCountRow
+              icon={<IconBook size="1rem" aria-hidden="true" />}
+              label={t("Annotate.Book")}
+              color={QUALITY_INFO.book.color}
+              white={whiteBook}
+              black={blackBook}
+            />
+            {annotationRow("!!")}
+            {annotationRow("!")}
+            {POSITIVE_MOVE_ROWS.map(({ quality, Icon }) => {
+              const { color, translationKey } = QUALITY_INFO[quality];
+              return (
+                <MoveCountRow
+                  key={quality}
+                  icon={<Icon size="1rem" aria-hidden="true" />}
+                  label={t(`Annotate.${translationKey}`)}
+                  color={color}
+                  white={positiveMoveCounts.white[quality]}
+                  black={positiveMoveCounts.black[quality]}
+                />
+              );
+            })}
+            {(["!?", "?!", "?", "??", "⊗"] as const).map(annotationRow)}
+          </Table.Tbody>
+        </Table>
       </Paper>
     );
   },
@@ -315,78 +368,126 @@ function MoveCountRow({
   black: number;
   onNavigate?: (side: Color) => void;
 }) {
+  const { t } = useTranslation();
+  const active = white + black > 0;
   return (
-    <>
-      <Grid.Col
-        className={cx(white > 0 && onNavigate && classes.label)}
-        span={3}
-        ta="center"
-        c={white > 0 ? color : undefined}
-        onClick={white > 0 && onNavigate ? () => onNavigate("white") : undefined}
-      >
-        {white}
-      </Grid.Col>
-      <Grid.Col span={2} ta="center" fw="bold" c={white + black > 0 ? color : undefined}>
-        {icon}
-      </Grid.Col>
-      <Grid.Col span={4} c={white + black > 0 ? color : undefined}>
-        {label}
-      </Grid.Col>
-      <Grid.Col
-        className={cx(black > 0 && onNavigate && classes.label)}
-        span={3}
-        ta="center"
-        c={black > 0 ? color : undefined}
-        onClick={black > 0 && onNavigate ? () => onNavigate("black") : undefined}
-      >
-        {black}
-      </Grid.Col>
-    </>
+    <Table.Tr>
+      <Table.Th scope="row">
+        <Group gap="xs" wrap="nowrap">
+          <Badge
+            variant="light"
+            color={active ? color : "gray"}
+            w={32}
+            px={0}
+            style={{ flexShrink: 0 }}
+            aria-hidden
+          >
+            {icon}
+          </Badge>
+          <Text size="sm" c={active ? undefined : "dimmed"} style={{ overflowWrap: "anywhere" }}>
+            {label}
+          </Text>
+        </Group>
+      </Table.Th>
+      {(["white", "black"] as const).map((side) => {
+        const count = side === "white" ? white : black;
+        const player = side === "white" ? t("Common.WHITE") : t("Common.BLACK");
+        return (
+          <Table.Td key={side} ta="center">
+            {count && onNavigate ? (
+              <Button
+                size="xs"
+                variant="light"
+                color={color}
+                fullWidth
+                px={0}
+                c="var(--mantine-color-text)"
+                aria-label={`${player}, ${label}, ${count}`}
+                onClick={() => onNavigate(side)}
+              >
+                {count}
+              </Button>
+            ) : (
+              <Text size="sm" c={count ? undefined : "dimmed"} lh="1.875rem">
+                {count}
+              </Text>
+            )}
+          </Table.Td>
+        );
+      })}
+    </Table.Tr>
   );
 }
 
 function AccuracyCard({
-  color,
+  side,
   cpl,
   accuracy,
   elo,
 }: {
-  color: string;
+  side: Color;
   cpl: number;
-  accuracy: number;
+  accuracy: number | null;
   elo: number;
 }) {
   const { t } = useTranslation();
-
+  const player = side === "white" ? t("Common.WHITE") : t("Common.BLACK");
   return (
     <Paper withBorder p="xs">
-      <Group justify="space-between">
-        <Stack gap={0} align="start">
-          <Text c="dimmed">{color}</Text>
-          <Text fz="sm">{cpl.toFixed(1)} ACPL</Text>
-        </Stack>
-        <Stack gap={0} align="center">
-          <Text fz="xl" lh="normal">
-            {accuracy.toFixed(1)}%
+      <Stack gap={4}>
+        <Group gap={6}>
+          <span
+            aria-hidden
+            style={{
+              background: side,
+              border: "1px solid var(--mantine-color-gray-6)",
+              width: 12,
+              height: 12,
+              borderRadius: "50%",
+            }}
+          />
+          <Text size="sm" fw={600}>
+            {player}
           </Text>
-          <Text fz="sm" c="dimmed" lh="normal">
-            {t("Board.Analysis.Accuracy")}
-          </Text>
-          {elo > 0 && (
-            <Tooltip
-              label={t("Board.Analysis.EstimatedRating.Desc")}
-              multiline
-              w="min(18rem, calc(100vw - 2rem))"
-              withArrow
-            >
-              <Text fz="xs" c="dimmed" lh="normal" style={{ cursor: "help" }}>
-                {t("Board.Analysis.PerformanceRating")}{" "}
-                {t("Board.Analysis.EstimatedRating", { elo })}
+        </Group>
+        {accuracy !== null && Number.isFinite(accuracy) ? (
+          <>
+            <Group gap={4} align="baseline">
+              <Text size="lg" fw={700} lh={1}>
+                {accuracy.toFixed(1)}%
               </Text>
-            </Tooltip>
-          )}
-        </Stack>
-      </Group>
+              <Text size="xs" c="dimmed">
+                {t("Board.Analysis.Accuracy")}
+              </Text>
+            </Group>
+            <Progress
+              size="xs"
+              value={accuracy}
+              aria-label={`${player} ${t("Board.Analysis.Accuracy")}`}
+            />
+            <Text size="xs" c="dimmed">
+              {cpl.toFixed(1)} ACPL
+            </Text>
+            {elo > 0 && (
+              <Tooltip
+                label={t("Board.Analysis.EstimatedRating.Desc")}
+                multiline
+                w="min(18rem, calc(100vw - 2rem))"
+                withArrow
+              >
+                <Text fz="xs" c="dimmed" lh="normal" style={{ cursor: "help" }}>
+                  {t("Board.Analysis.PerformanceRating")}{" "}
+                  {t("Board.Analysis.EstimatedRating", { elo })}
+                </Text>
+              </Tooltip>
+            )}
+          </>
+        ) : (
+          <Text size="sm" c="dimmed">
+            {t("Board.Analysis.InsufficientData")}
+          </Text>
+        )}
+      </Stack>
     </Paper>
   );
 }

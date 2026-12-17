@@ -1,6 +1,6 @@
 import type { DrawShape } from "@lichess-org/chessground/draw";
 import { isNormal, makeUci, type Move, parseUci } from "chessops";
-import { INITIAL_FEN, makeFen } from "chessops/fen";
+import { makeFen } from "chessops/fen";
 import { makeSan, parseSan } from "chessops/san";
 import { type Draft, produce } from "immer";
 import { createStore, type StateCreator } from "zustand";
@@ -173,18 +173,24 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                 produce((state) => {
                     const colorN = color === "white" ? 1 : 0;
 
-                    let p: number[] = state.position;
+                    let p: number[] = [...state.position];
                     let node = getNodeAtPath(state.root, p);
+                    let wrapped = state.position.length === 0;
                     while (true) {
                         if (node.children.length === 0) {
+                            if (wrapped) {
+                                return;
+                            }
+                            wrapped = true;
                             p = [];
+                            node = state.root;
                         } else {
                             p.push(0);
+                            node = node.children[0];
                         }
 
-                        node = getNodeAtPath(state.root, p);
-
                         if (
+                            p.length > 0 &&
                             node.annotations.includes(annotation) &&
                             node.halfMoves % 2 === colorN
                         ) {
@@ -309,13 +315,16 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                 produce((state) => {
                     if (state.position.length === 0) return;
 
-                    const parent = getNodeAtPath(state.root, state.position.slice(0, -1));
-                    const branchIndex = state.position[state.position.length - 1];
+                    let parent = getNodeAtPath(state.root, state.position.slice(0, -1));
+                    let branchIndex = state.position[state.position.length - 1];
                     const node = parent.children[branchIndex];
+                    if (!node) return;
 
                     // Makes the navigation more fluid and compatible with next/previous branching
                     if (node.children.length >= 2 && parent.children.length <= 1) {
                         state.position.push(0);
+                        parent = node;
+                        branchIndex = 0;
                     }
 
                     state.position = [
@@ -329,13 +338,16 @@ export const createTreeStore = (id?: string, initialTree?: TreeState) => {
                 produce((state) => {
                     if (state.position.length === 0) return;
 
-                    const parent = getNodeAtPath(state.root, state.position.slice(0, -1));
-                    const branchIndex = state.position[state.position.length - 1];
+                    let parent = getNodeAtPath(state.root, state.position.slice(0, -1));
+                    let branchIndex = state.position[state.position.length - 1];
                     const node = parent.children[branchIndex];
+                    if (!node) return;
 
                     // Makes the navigation more fluid and compatible with next/previous branching
                     if (node.children.length >= 2 && parent.children.length <= 1) {
                         state.position.push(0);
+                        parent = node;
+                        branchIndex = 0;
                     }
 
                     state.position = [
@@ -616,7 +628,7 @@ function makeMove({
 
     const newFen = makeFen(pos.toSetup());
 
-    if ((changeHeaders && isThreeFoldRepetition(state, newFen)) || is50MoveRule(newFen)) {
+    if (changeHeaders && (isThreeFoldRepetition(state, newFen, position) || is50MoveRule(newFen))) {
         state.headers.result = "1/2-1/2";
     }
 
@@ -661,17 +673,22 @@ function getBoardState(fen: string): string {
     return fen.split(" ").slice(0, 4).join(" ");
 }
 
-function isThreeFoldRepetition(state: TreeState, fen: string): boolean {
+function isThreeFoldRepetition(
+    state: TreeState,
+    fen: string,
+    position: number[] = state.position,
+): boolean {
     const targetState = getBoardState(fen);
     let matchCount = 0;
 
-    if (getBoardState(INITIAL_FEN) === targetState) {
+    if (getBoardState(state.root.fen) === targetState) {
         matchCount++;
     }
 
     let node = state.root;
-    for (const i of state.position) {
+    for (const i of position) {
         node = node.children[i];
+        if (!node) break;
         if (getBoardState(node.fen) === targetState) {
             matchCount++;
             if (matchCount >= 2) return true;

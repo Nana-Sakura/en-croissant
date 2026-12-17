@@ -9,11 +9,18 @@ import { expect, test, vi } from "vitest";
 import type { BestMoves } from "@/bindings";
 import Board from "@/components/boards/Board";
 import EvalChart from "@/components/common/EvalChart";
+import GameNotation from "@/components/common/GameNotation";
 import { TreeStateContext } from "@/components/common/TreeStateContext";
 import ReportPanel from "@/components/panels/analysis/ReportPanel";
 import AnnotationPanel from "@/components/panels/annotation/AnnotationPanel";
 import { useMoveQuality } from "@/hooks/useMoveQuality";
-import { activeTabAtom, engineMovesFamily, reportTypeAtom } from "@/state/atoms";
+import {
+  activeTabAtom,
+  engineMovesFamily,
+  reportTypeAtom,
+  currentShowCommentsAtom,
+  tableViewAtom,
+} from "@/state/atoms";
 import { createTreeStore } from "@/state/store/tree";
 import zh from "@/translation/zh-CN.json";
 import { getGameStats, getPGN } from "@/utils/chess";
@@ -22,15 +29,17 @@ import { defaultTree, getDisplayedAnnotations } from "@/utils/treeReducer";
 vi.mock("@tauri-apps/plugin-os", () => ({ platform: () => "macos" }));
 vi.mock("@/components/common/ProgressButton", () => ({ default: () => null }));
 vi.mock("@mantine/charts", () => ({
-  AreaChart: ({ referenceLines }: { referenceLines: { x?: string; label?: string }[] }) => (
+  AreaChart: ({
+    referenceLines,
+  }: {
+    referenceLines: { x?: string; strokeDasharray?: string }[];
+  }) => (
     <div>
-      {referenceLines.map(({ x, label }) =>
-        label ? (
-          <span key={label} data-reference={x}>
-            {label}
-          </span>
-        ) : null,
-      )}
+      {referenceLines
+        .filter((line) => line.strokeDasharray)
+        .map(({ x }) => (
+          <span key={x} data-reference={x} />
+        ))}
     </div>
   ),
 }));
@@ -64,6 +73,8 @@ test("the Chinese report renders a grade, percentage, and empty stages", async (
   const container = document.createElement("div");
   container.innerHTML = markup;
   const table = container.querySelector("table")!;
+  expect(container.textContent).toContain("已分析 1 / 1 手");
+  expect(container.textContent).toContain("数据不足");
   expect(container.textContent).toContain("分阶段精度");
   expect(
     Array.from(table.querySelectorAll('th[scope="row"]'), (heading) => heading.textContent),
@@ -100,13 +111,13 @@ test("the chart marks the same first endgame ply as the phase table in CP and WD
         <I18nextProvider i18n={i18n}>
           <MantineProvider>
             <TreeStateContext.Provider value={store}>
-              <EvalChart phases={stats.phases} isAnalysing={false} startAnalysis={() => {}} />
+              <EvalChart phases={stats.phases} isAnalysing={false} />
             </TreeStateContext.Provider>
           </MantineProvider>
         </I18nextProvider>
       </Provider>,
     );
-    expect(markup).toContain('data-reference="2... Qxb2">残局');
+    expect(markup).toContain('data-reference="2... Qxb2"');
   }
 });
 
@@ -257,12 +268,48 @@ test("the Chinese report shows separate counts for Great, Best, Excellent and Go
     ["极好", "0", "1"],
     ["好着", "1", "0"],
   ]) {
-    const columns = Array.from(container.querySelectorAll(".mantine-Grid-col"));
-    const labelIndex = columns.findIndex((column) => column.textContent === label);
-    expect(columns[labelIndex - 2]?.textContent).toBe(white);
-    expect(columns[labelIndex + 1]?.textContent).toBe(black);
+    const rows = Array.from(container.querySelectorAll('table[aria-label="走法评价"] tbody tr'));
+    const row = rows.find((tr) => tr.querySelector("th")?.textContent?.includes(label));
+    expect(Array.from(row!.querySelectorAll("td"), (cell) => cell.textContent)).toEqual([
+      white,
+      black,
+    ]);
   }
 });
+
+test.each([false, true])(
+  "game notation retains review glyphs and book moves in table mode %s",
+  async (table) => {
+    const i18n = i18next.createInstance();
+    await i18n.init({ lng: "zh-CN", resources: { "zh-CN": zh } });
+    const store = createTreeStore();
+    const actions = store.getState();
+    actions.makeMove({ payload: "e4" });
+    actions.setEngineJudgment({ quality: "book", book: true });
+    actions.makeMove({ payload: "e5" });
+    actions.setEngineJudgment({ quality: "great", annotation: "!" });
+    store.getInitialState = store.getState;
+    const atoms = createStore();
+    atoms.set(tableViewAtom, table);
+    atoms.set(currentShowCommentsAtom, true);
+    const container = document.createElement("div");
+    container.innerHTML = renderToStaticMarkup(
+      <I18nextProvider i18n={i18n}>
+        <Provider store={atoms}>
+          <MantineProvider>
+            <TreeStateContext.Provider value={store}>
+              <GameNotation />
+            </TreeStateContext.Provider>
+          </MantineProvider>
+        </Provider>
+      </I18nextProvider>,
+    );
+    expect(container.querySelector("button .tabler-icon-book")).toBeTruthy();
+    expect(container.querySelector('button[aria-current="step"]')?.textContent).toContain("e5!");
+    expect(Boolean(container.querySelector("table"))).toBe(table);
+    expect(store.getState().root.children[0].children[0].annotations).toEqual([]);
+  },
+);
 
 test("ordinary positive ratings have distinct board icons without notation glyphs", async () => {
   const i18n = i18next.createInstance();

@@ -2,24 +2,11 @@ import pgn from "./fixtures/terminal-mate-zero.pgn?raw";
 import { INITIAL_FEN } from "chessops/fen";
 import { getChartEvaluation } from "@/components/common/evalChartScore";
 import { resolveMateScore } from "../score";
-import { parsePgn } from "chessops/pgn";
+import { importMainline } from "./importMainline";
 import { expect, test } from "vitest";
-import type { Token } from "@/bindings";
 import { getGameStats, getPGN, innerParsePGN } from "../chess";
 import { positionFromFen } from "../chessops";
 import { treeIteratorMainLine } from "../treeReducer";
-
-// Exercise the frontend PGN importer without requiring Tauri's lexer process.
-function importMainline(pgn: string) {
-    const game = parsePgn(pgn)[0];
-    const tokens: Token[] = [];
-    for (const comment of game.comments ?? []) tokens.push({ type: "Comment", value: comment });
-    for (const move of game.moves.mainline()) {
-        tokens.push({ type: "San", value: move.san });
-        for (const comment of move.comments ?? []) tokens.push({ type: "Comment", value: comment });
-    }
-    return innerParsePGN(tokens, game.headers.get("FEN"));
-}
 
 test("the reported game credits checkmate without rewriting its saved evaluations", () => {
     const { root } = importMainline(pgn);
@@ -30,8 +17,13 @@ test("the reported game credits checkmate without rewriting its saved evaluation
     expect(positionFromFen(last.fen)[0]?.isCheckmate()).toBe(true);
     const before = JSON.stringify(root);
     const stats = getGameStats(root);
-    expect(stats.whiteAccuracy).toBeCloseTo(90.2191343175, 6);
-    expect(stats.blackAccuracy).toBeCloseTo(85.7818537224, 6);
+    // The local report blends the arithmetic and smoothed harmonic means.
+    // An unsigned mate must give the same result as its signed equivalent.
+    const signed = importMainline(pgn.replace("[%eval #0]", "[%eval #1]"));
+    expect(getGameStats(signed.root)).toEqual(stats);
+    expect(stats.evaluatedMoves).toBe(99);
+    expect(stats.whiteAccuracy).toBeCloseTo(91.2798923891, 6);
+    expect(stats.blackAccuracy).toBeCloseTo(87.6753821672, 6);
     expect(stats.whiteCPL).toBeCloseTo(31.54, 6);
     expect(stats.blackCPL).toBeCloseTo(50.1224489796, 6);
     expect(JSON.stringify(root)).toBe(before);
@@ -103,6 +95,16 @@ test("ordinary scores and nonzero mate distances are unchanged", () => {
             children: [],
         }),
     ).toBe(0);
+});
+
+test("the graph uses the same centipawn curve and tablebase direction as the board", () => {
+    const position = { fen: INITIAL_FEN, children: [] };
+    const chart = (type: "cp" | "dtz", value: number) =>
+        getChartEvaluation({ ...position, score: { value: { type, value }, wdl: null } });
+    expect(chart("cp", 100)).toBeCloseTo(Math.tanh(0.00368208 * 50), 8);
+    expect(chart("dtz", 1)).toBe(1);
+    expect(chart("dtz", -3)).toBe(-1);
+    expect(chart("dtz", 0)).toBe(0);
 });
 
 test("coverage counts isolated scores without grading across missing or unresolved positions", () => {

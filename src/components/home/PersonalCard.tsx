@@ -27,6 +27,7 @@ import { getFidePlayer } from "@/utils/lichess/api";
 import { isMatchingFidePlayer } from "@/utils/fideMatch";
 import COUNTRIES from "../databases/countries.json";
 import classes from "./PersonalCard.module.css";
+import PlayerEstimateButton from "./PlayerEstimateButton";
 import { DatabaseViewStateContext } from "../databases/DatabaseViewStateContext";
 import FideInfo from "../databases/FideInfo";
 import OpeningsPanel, { type OpeningSource } from "./PersonalCardPanels/OpeningsPanel";
@@ -150,6 +151,9 @@ function PersonalPlayerCard({
           </Text>
         )}
       </Box>
+      {openingSources && openingSources.length > 0 && (
+        <PlayerEstimateButton key={JSON.stringify(openingSources)} sources={openingSources} />
+      )}
       <Tabs
         className={classes.tabs}
         mt="xs"

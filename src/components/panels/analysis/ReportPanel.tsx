@@ -41,6 +41,7 @@ import { getGameStats, getMainLine } from "@/utils/chess";
 
 import { QUALITY_INFO } from "@/utils/classification";
 import { GAME_PHASES } from "@/utils/phase";
+import type { PerformanceProfile } from "@/utils/performance";
 import ReportModal from "./ReportModal";
 
 function ReportPanel() {
@@ -130,13 +131,10 @@ function ReportPanel() {
               <AccuracyCard
                 key={side}
                 side={side}
-                accuracy={
-                  GAME_PHASES.some((phase) => stats.phaseAccuracy[phase][side])
-                    ? stats[`${side}Accuracy`]
-                    : null
-                }
+                accuracy={stats[`${side}Accuracy`]}
                 cpl={stats[`${side}CPL`]}
                 elo={stats[`${side}EstimatedRating`]}
+                profile={stats[`${side}PerformanceProfile`]}
               />
             ))}
           </SimpleGrid>
@@ -419,19 +417,25 @@ function MoveCountRow({
   );
 }
 
-function AccuracyCard({
+export function AccuracyCard({
   side,
   cpl,
   accuracy,
   elo,
+  profile,
 }: {
   side: Color;
   cpl: number;
   accuracy: number | null;
   elo: number;
+  profile: PerformanceProfile;
 }) {
   const { t } = useTranslation();
   const player = side === "white" ? t("Common.WHITE") : t("Common.BLACK");
+  const phases = GAME_PHASES.map((phase) => ({
+    label: t(`Board.Analysis.${phase.charAt(0).toUpperCase()}${phase.slice(1)}`),
+    rating: profile.phases[phase].rating,
+  }));
   return (
     <Paper withBorder p="xs">
       <Stack gap={4}>
@@ -468,19 +472,23 @@ function AccuracyCard({
             <Text size="xs" c="dimmed">
               {cpl.toFixed(1)} ACPL
             </Text>
-            {elo > 0 && (
-              <Tooltip
-                label={t("Board.Analysis.EstimatedRating.Desc")}
-                multiline
-                w="min(18rem, calc(100vw - 2rem))"
-                withArrow
-              >
-                <Text fz="xs" c="dimmed" lh="normal" style={{ cursor: "help" }}>
-                  {t("Board.Analysis.PerformanceRating")}{" "}
-                  {t("Board.Analysis.EstimatedRating", { elo })}
-                </Text>
-              </Tooltip>
-            )}
+            <Tooltip
+              label={t("Board.Analysis.EstimatedRating.Desc")}
+              multiline
+              w="min(18rem, calc(100vw - 2rem))"
+              withArrow
+            >
+              <Text fz="xs" c="dimmed" lh="normal" style={{ cursor: "help" }}>
+                {t("Board.Analysis.PerformanceRating")}{" "}
+                {elo > 0 ? t("Board.Analysis.EstimatedRating", { elo }) : "—"}
+                {elo > 0 && elo < 1200 ? ` · ${t("Board.Analysis.BelowRange")}` : ""}
+              </Text>
+            </Tooltip>
+            <Text fz="xs" c="dimmed" lh="normal">
+              {phases
+                .map((phase) => `${phase.label} ${phase.rating > 0 ? phase.rating : "—"}`)
+                .join(" · ")}
+            </Text>
           </>
         ) : (
           <Text size="sm" c="dimmed">

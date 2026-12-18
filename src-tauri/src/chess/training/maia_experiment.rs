@@ -298,7 +298,7 @@ async fn run_maia_experiment() {
             expanded_start + screen_budget,
             expanded_start + expanded_budget,
         ),
-        REVIEW_LIMIT,
+        ReviewPass::Single,
         |_| {},
     )
     .await;

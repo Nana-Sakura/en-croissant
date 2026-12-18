@@ -47,6 +47,7 @@ export default function TrainingHistory({ scope }: { scope: string }) {
                   <Table.Th scope="row">{dateFormat.format(entry.analyzedAt)}</Table.Th>
                   <Table.Td>
                     {[entry.engineName, entry.engineVersion].filter(Boolean).join(" · ")}
+                    {!entry.sampling && ` · ${t("Home.Training.LegacySampling")}`}
                   </Table.Td>
                   <Table.Td>{entry.games}</Table.Td>
                   <Table.Td>{rate(entry.best, entry.screened)}</Table.Td>

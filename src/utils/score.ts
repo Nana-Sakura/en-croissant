@@ -40,7 +40,31 @@ export function getTerminalScore(position?: Chess | null): ScoreValue | null {
 }
 
 export function getWinChance(centipawns: number) {
-    return 50 + 50 * (2 / (1 + Math.exp(-0.00368208 * centipawns)) - 1);
+    return 100 / (1 + Math.exp(-0.00368208 * centipawns));
+}
+
+/** Convert a white-relative score to the mover's expected points on a 0–100 scale. */
+export function expectedPoints(score: ScoreValue, color: Color): number | null {
+    if (!Number.isFinite(score.value) || score.type === "dtz") return null;
+    const value = color === "white" ? score.value : -score.value;
+    if (score.type === "mate") return value > 0 ? 100 : value < 0 ? 0 : null;
+    return getWinChance(value);
+}
+
+/** DTZ is a distance, so only use its sign for the position display. */
+export function positionPoints(score: ScoreValue, color: Color): number | null {
+    if (score.type !== "dtz") return expectedPoints(score, color);
+    if (!Number.isFinite(score.value)) return null;
+    return 50 + 50 * Math.sign(color === "white" ? score.value : -score.value);
+}
+
+export function compareScores(bestScore: ScoreValue, playedScore: ScoreValue, color: Color) {
+    const best = expectedPoints(bestScore, color);
+    const played = expectedPoints(playedScore, color);
+    // Separate searches occasionally disagree. A large gain over the supposed
+    // best move gives us no reliable baseline for grading or accuracy.
+    if (best === null || played === null || played > best + 3) return null;
+    return { best, played, loss: Math.max(0, best - played) };
 }
 
 // Mate zero has no sign. Resolve its winner from the actual position, without
@@ -75,13 +99,10 @@ function normalizeScores(
     };
 }
 
-export function getAccuracy(prev: ScoreValue, next: ScoreValue, color: Color): number {
-    const { prevCP, nextCP } = normalizeScores(prev, next, color);
-    return minMax(
-        103.1668 * Math.exp(-0.04354 * (getWinChance(prevCP) - getWinChance(nextCP))) - 3.1669 + 1,
-        0,
-        100,
-    );
+export function getAccuracy(prev: ScoreValue, next: ScoreValue, color: Color): number | null {
+    const comparison = compareScores(prev, next, color);
+    if (!comparison) return null;
+    return minMax(103.1668 * Math.exp(-0.04354 * comparison.loss) - 3.1669 + 1, 0, 100);
 }
 
 export function getCPLoss(prev: ScoreValue, next: ScoreValue, color: Color): number {

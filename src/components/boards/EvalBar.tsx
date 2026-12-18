@@ -3,7 +3,7 @@ import { Box, Text, Tooltip, useMantineTheme } from "@mantine/core";
 import { useAtom } from "jotai";
 import type { Score } from "@/bindings";
 import { currentEvalBarDisplayAtom, currentEvalOpenAtom } from "@/state/atoms";
-import { formatScore, getWinChance } from "@/utils/score";
+import { formatScore, positionPoints } from "@/utils/score";
 
 function EvalBar({ score, orientation }: { score: Score | null; orientation: Color }) {
   const theme = useMantineTheme();
@@ -73,8 +73,7 @@ function EvalBar({ score, orientation }: { score: Score | null; orientation: Col
         </Box>
       ));
     } else {
-      const progress =
-        scoreValue.type === "cp" ? getWinChance(scoreValue.value) : scoreValue.value > 0 ? 100 : 0;
+      const progress = positionPoints(scoreValue, "white") ?? 50;
 
       ScoreBars = [
         <Box

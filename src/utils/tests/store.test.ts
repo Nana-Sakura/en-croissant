@@ -3,8 +3,15 @@ import { makeFen } from "chessops/fen";
 import { parseSan } from "chessops/san";
 import { beforeEach, expect, test } from "vitest";
 import { createTreeStore } from "@/state/store/tree";
-import { getGameStats, getMainLine } from "@/utils/chess";
-import { createNode, defaultTree, getDisplayedAnnotations, type TreeState } from "@/utils/treeReducer";
+import { getGameStats, getMainLine, getPGN, innerParsePGN } from "@/utils/chess";
+import {
+    createNode,
+    defaultTree,
+    getDisplayedAnnotations,
+    type TreeState,
+} from "@/utils/treeReducer";
+
+import { importMainline } from "./importMainline";
 
 const store = createTreeStore();
 
@@ -560,6 +567,7 @@ test("should handle addAnalysis", () => {
                     reportQuality: "best",
                     reportDepth: 1,
                     reportEvaluation: {
+                        bestUci: "e2e4",
                         best: { type: "cp", value: 10 },
                         played: { type: "cp", value: 10 },
                     },
@@ -711,6 +719,7 @@ test("report phase accuracy uses the played candidate from the same engine searc
     ]);
     const { phaseAccuracy, whiteAccuracy, blackAccuracy } = getGameStats(store.getState().root);
     expect(whiteAccuracy).toBe(100);
+    if (blackAccuracy === null) throw new Error("Expected Black to have a graded move");
     expect(blackAccuracy).toBeLessThan(50);
     expect(phaseAccuracy.opening).toEqual({
         white: { accuracy: whiteAccuracy, moves: 1 },
@@ -763,6 +772,75 @@ test("report move counts ignore live ratings until regenerated but reflect manua
     expect(stats().positiveMoveCounts.black.best).toBe(1);
 });
 
+test("saving and reopening a report restores the grades and comparisons without live overrides", () => {
+    const actions = store.getState();
+    actions.makeMoves({ payload: ["e4", "e5", "Nf3", "Nc6", "Bb5", "a6"] });
+    const excellent = lineAnalysis(["d7d5"], 0);
+    excellent.best.push({ ...lineAnalysis(["e7e5"], 10).best[0], multipv: 2 });
+    const good = lineAnalysis(["d2d4"], 0);
+    good.best.push({ ...lineAnalysis(["g1f3"], -40).best[0], multipv: 2 });
+    actions.addAnalysis([
+        lineAnalysis(["e2e4"], 0),
+        excellent,
+        good,
+        lineAnalysis(["b8c6"], 0),
+        lineAnalysis(["f1b5"], 0, { book: true }),
+        lineAnalysis(["g8f6"], 0),
+        lineAnalysis(["b5a4"], 400),
+    ]);
+    actions.goToMove([0, 0]);
+    actions.setComment("Main idea [%other tag]");
+    actions.setEngineJudgment({ quality: "great", annotation: "!" });
+    actions.setScore({ value: { type: "cp", value: 63 }, wdl: null }, 32);
+    const original = store.getState();
+    const options = { headers: original.headers, glyphs: true, comments: true, variations: true };
+    const saved = getPGN(original.root, { ...options, extraMarkups: true });
+    const reopened = importMainline(saved);
+    expect(getGameStats(reopened.root)).toEqual(getGameStats(original.root));
+    const black = reopened.root.children[0].children[0];
+    expect(black).toMatchObject({
+        annotations: [],
+        comment: "Main idea [%other tag]",
+        depth: 32,
+        reportDepth: 18,
+        reportQuality: "excellent",
+        reportEvaluation: {
+            best: { type: "cp", value: 0 },
+            played: { type: "cp", value: 10 },
+            bestUci: "d7d5",
+            runnerUp: { type: "cp", value: 10 },
+        },
+    });
+    expect(black.engineQuality).toBeUndefined();
+    expect(getDisplayedAnnotations(black)).toEqual([]);
+    expect(getPGN(reopened.root, { ...options, extraMarkups: true })).toBe(saved);
+    const clean = getPGN(reopened.root, { ...options, extraMarkups: false });
+    expect(clean).not.toContain("[%ecq");
+    expect(clean).toContain("Main idea [%other tag]");
+    expect(clean).toContain("a6 $4");
+});
+
+test("report markers respect variation boundaries, empty evaluations, and unknown directives", () => {
+    const { root } = innerParsePGN([
+        { type: "San", value: "e4" },
+        { type: "Comment", value: "[%ecq 1 book -] [%clk 0:03:01]" },
+        { type: "ParenOpen" },
+        { type: "San", value: "d4" },
+        { type: "Comment", value: "[%ecq 1 best 21 -10 -10]" },
+        { type: "ParenClose" },
+        { type: "San", value: "e5" },
+        { type: "Comment", value: "[%ecq 1 unknown 18] [%ecq 2 best 17] [%ecq 1 best 18 10]" },
+    ]);
+    const [e4, d4] = root.children;
+    expect(e4).toMatchObject({ reportQuality: "book", book: true, clock: 181, comment: "" });
+    expect(e4.reportEvaluation).toBeNull();
+    expect(e4.reportDepth).toBeUndefined();
+    expect(d4.reportQuality).toBe("best");
+    expect(getGameStats(root).positiveMoveCounts.white.best).toBe(0);
+    expect(e4.children[0].reportQuality).toBeUndefined();
+    expect(e4.children[0].comment).toBe("[%ecq 1 unknown 18] [%ecq 2 best 17] [%ecq 1 best 18 10]");
+});
+
 test("phase accuracy handles a black-to-move start and a middlegame-to-endgame transition", () => {
     store.setState(defaultTree("r3k2r/8/1q6/8/8/2B5/1N6/R3K2R b - - 0 20"));
     store.getState().makeMoves({ payload: ["h8g8", "h1g1", "b6b2", "c3b2"] });
@@ -784,8 +862,9 @@ test("phase accuracy handles a black-to-move start and a middlegame-to-endgame t
     });
 });
 
-test("performance Elo needs paired report evidence but ignores the result and opponent rating", () => {
-    const moves = "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 d6 c3 O-O h3 Nb8 d4 Nbd7 c4 c6".split(" ");
+test("performance Elo needs paired report evidence and ignores both ratings and the result", () => {
+    const moves =
+        "e4 e5 Nf3 Nc6 Bb5 a6 Ba4 Nf6 O-O Be7 Re1 b5 Bb3 d6 c3 O-O h3 Nb8 d4 Nbd7 c4 c6".split(" ");
     const actions = store.getState();
     const score = { value: { type: "cp" as const, value: 0 }, wdl: null };
     actions.setScore(score, 18);
@@ -810,16 +889,38 @@ test("performance Elo needs paired report evidence but ignores the result and op
     actions.addAnalysis(report);
     const whiteEstimate = stats().whiteEstimatedRating;
     expect(whiteEstimate).toBeGreaterThan(1500);
+    const profile = stats().whitePerformanceProfile;
+    expect(profile.games).toBe(1);
+    expect(profile.rating).toBe(whiteEstimate);
+    expect(profile.interval).toBeNull();
+    expect(profile.decisions).toBeGreaterThan(0);
+    expect(
+        profile.phases.opening.decisions +
+            profile.phases.middlegame.decisions +
+            profile.phases.endgame.decisions,
+    ).toBe(profile.decisions);
+    const saved = getPGN(store.getState().root, {
+        headers,
+        glyphs: true,
+        comments: false,
+        extraMarkups: true,
+        variations: false,
+    });
+    expect(getGameStats(importMainline(saved).root, headers)).toEqual(stats());
     expect(stats({ ...headers, black_elo: 1100, result: "0-1" }).whiteEstimatedRating).toBe(
         whiteEstimate,
     );
-    const estimateWithoutRating = stats({ ...headers, white_elo: undefined }).whiteEstimatedRating;
-    expect(estimateWithoutRating).toBeGreaterThan(0);
-    expect(Math.abs(whiteEstimate - estimateWithoutRating)).toBeLessThanOrEqual(100);
+    for (const white_elo of [undefined, 650, 2800]) {
+        expect(stats({ ...headers, white_elo }).whiteEstimatedRating).toBe(whiteEstimate);
+    }
+    actions.goToMove([0]);
+    actions.setEngineJudgment({ quality: "book", book: true });
+    expect(stats().whiteEstimatedRating).toBe(whiteEstimate);
 
     actions.addAnalysis(report.map((row) => ({ ...row, book: true })));
     expect(stats().whiteAccuracy).toBeCloseTo(100);
     expect(stats().whiteEstimatedRating).toBe(0);
+    expect(stats().whitePerformanceProfile.decisions).toBe(0);
     actions.addAnalysis(
         report.map((row) => ({
             ...row,
@@ -839,7 +940,8 @@ test("one zero does not collapse a four-move endgame", () => {
         { ...lineAnalysis([moves[6]], -1000).best[0], multipv: 2 },
     ];
     store.getState().addAnalysis(analysis);
-    const { phaseAccuracy } = getGameStats(store.getState().root);
+    const { phaseAccuracy, whiteAccuracy } = getGameStats(store.getState().root);
+    expect(whiteAccuracy).toBe(phaseAccuracy.endgame.white?.accuracy);
     expect(phaseAccuracy.endgame.white?.moves).toBe(4);
     expect(phaseAccuracy.endgame.white?.accuracy).toBeCloseTo(51.56, 2);
     expect(phaseAccuracy.endgame.black).toEqual({ accuracy: 100, moves: 3 });
@@ -894,6 +996,14 @@ test("the report scores a checkmating move even without an engine evaluation of 
         value: -1,
     });
     expect(getGameStats(root).phaseAccuracy.opening.black).toEqual({ accuracy: 100, moves: 2 });
+    const saved = getPGN(root, {
+        headers: store.getState().headers,
+        glyphs: true,
+        comments: true,
+        extraMarkups: true,
+        variations: true,
+    });
+    expect(getGameStats(importMainline(saved).root)).toEqual(getGameStats(root));
 });
 
 test("legacy position evaluations never bridge a gap in coverage", () => {
@@ -945,4 +1055,25 @@ test("should handle promoteVariation", () => {
             ],
         },
     });
+});
+
+test("an inconsistent search is neither an Excellent move nor a perfect legacy fallback", () => {
+    store.getState().makeMove({ payload: "d4" });
+    store.getState().addAnalysis([lineAnalysis(["e2e4"], 0), lineAnalysis(["d7d5"], 300)]);
+    const { root } = store.getState();
+    expect(root.children[0].reportQuality).toBe("none");
+    expect(root.children[0].reportEvaluation).toBeNull();
+    const stats = getGameStats(root);
+    expect(stats.whiteAccuracy).toBeNull();
+    expect(stats.phaseAccuracy.opening.white).toBeNull();
+    expect(stats.positiveMoveCounts.white.excellent).toBe(0);
+});
+
+test("a real zero is retained in both the phase and total, distinct from no evidence", () => {
+    store.getState().makeMove({ payload: "d4" });
+    store.getState().addAnalysis([lineAnalysis(["e2e4"], 1000), lineAnalysis(["d7d5"], -1000)]);
+    const stats = getGameStats(store.getState().root);
+    expect(stats.whiteAccuracy).toBe(0);
+    expect(stats.blackAccuracy).toBeNull();
+    expect(stats.phaseAccuracy.opening.white).toEqual({ accuracy: 0, moves: 1 });
 });

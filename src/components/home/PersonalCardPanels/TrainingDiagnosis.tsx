@@ -27,8 +27,10 @@ import { GAME_PHASES, type GamePhase, phaseAtPly } from "@/utils/phase";
 import { practiceThemes, trainingPractice } from "@/utils/trainingPractice";
 import {
   formatMoveNumber,
+  isSupplemental,
   type loadTrainingReview,
   preferOpeningDeparture,
+  primaryTrainingStats,
   type ReviewEntry,
   type TrainingTimingGroup,
   trainingTimingGroup,
@@ -41,7 +43,13 @@ type FindingOrder = "loss" | "thinkTime" | "recent";
 type TimingFilter = TrainingTimingGroup | "all";
 type PhaseFilter = GamePhase | "all";
 type MoveCounts = { total: number; best: number; nearBest: number };
-const TIMING_GROUPS: TrainingTimingGroup[] = ["longThink", "quick", "ordinary", "untimed"];
+const TIMING_GROUPS: TrainingTimingGroup[] = [
+  "longThink",
+  "quick",
+  "pressure",
+  "ordinary",
+  "untimed",
+];
 type Props = {
   samples: Samples;
   scope: string;
@@ -75,10 +83,9 @@ export default function TrainingDiagnosis(props: Props) {
   );
   const diagnosisSamples = useMemo(
     () =>
-      samples.map((sample, index) => {
-        if (!sample.preferBookDeparture) return sample;
-        return preferOpeningDeparture(sample, openings?.[index]?.departurePly);
-      }),
+      samples.map((sample, index) =>
+        preferOpeningDeparture(sample, openings?.[index]?.departurePly, sample.preferBookDeparture),
+      ),
     [openings, samples],
   );
   const cacheKey = useMemo(
@@ -89,7 +96,7 @@ export default function TrainingDiagnosis(props: Props) {
         engine?.path,
         engine?.version,
         // Invalidate when either the search policy or the requested game data changes.
-        "30k/120k/36+6/90s/v5",
+        "30k/120k/36+6+losses/90s/v7",
         diagnosisSamples.map(({ input, review }) => [review.database, review.game, input]),
       ]),
     [scope, engine?.id, engine?.path, engine?.version, diagnosisSamples],
@@ -170,6 +177,7 @@ function DiagnosisRun({
   const timingLabels = {
     longThink: t("Home.Training.LongThinkSample"),
     quick: t("Home.Training.QuickSample"),
+    pressure: t("Home.Training.PressureSample"),
     ordinary: t("Home.Training.OtherTimedSample"),
     untimed: t("Home.Training.UntimedSample"),
   };
@@ -201,9 +209,10 @@ function DiagnosisRun({
     style: "percent",
     maximumFractionDigits: 1,
   });
+  const rates = primaryTrainingStats(samples, report?.screenedMoves ?? []);
   const timingStats = new Map<TrainingTimingGroup, MoveCounts>();
   const phaseStats = new Map<GamePhase, MoveCounts>();
-  for (const { gameIndex, ply, quality } of report?.screenedMoves ?? []) {
+  for (const { gameIndex, ply, quality } of rates.moves) {
     const sample = samples[gameIndex];
     const move = sample?.review.decisions.find((decision) => decision.ply === ply);
     if (!sample || !move) continue;
@@ -219,10 +228,6 @@ function DiagnosisRun({
     addCount(timingStats, group);
     addCount(phaseStats, phase);
   }
-  const activeTimingFilter =
-    timingFilter !== "all" && timingStats.has(timingFilter) ? timingFilter : "all";
-  const activePhaseFilter =
-    phaseFilter !== "all" && phaseStats.has(phaseFilter) ? phaseFilter : "all";
   function formatRate(hits: number, total: number) {
     return t("Home.Training.TimingRate", {
       hits,
@@ -248,6 +253,13 @@ function DiagnosisRun({
       },
     ];
   });
+  // Risk-selected reviews remain filterable even when no primary samples
+  // contributed to that phase or timing group.
+  const timingGroups = new Set(findings.map((item) => item.group));
+  const phases = new Set(findings.map((item) => item.phase));
+  const activeTimingFilter =
+    timingFilter !== "all" && timingGroups.has(timingFilter) ? timingFilter : "all";
+  const activePhaseFilter = phaseFilter !== "all" && phases.has(phaseFilter) ? phaseFilter : "all";
   const visibleFindings = findings
     .filter(
       ({ group, phase }) =>
@@ -313,17 +325,19 @@ function DiagnosisRun({
       } else if (stillCurrent && !savedReport) {
         setEmptyResult(next);
       }
-      if (stillCurrent && next.status === "complete" && next.screened > 0) {
+      const primary = primaryTrainingStats(samples, next.screenedMoves);
+      if (stillCurrent && next.status === "complete" && primary.moves.length > 0) {
         recordHistory({
           scope,
           analyzedAt: savedAt,
           engineId: engine.id,
           engineName: engine.name,
           engineVersion: engine.version,
-          games: next.screenedGames,
-          screened: next.screened,
-          best: next.screenedBest,
-          nearBest: next.screenedNearBest,
+          sampling: "primary",
+          games: primary.games,
+          screened: primary.moves.length,
+          best: primary.best,
+          nearBest: primary.nearBest,
         });
       }
     } catch {
@@ -410,21 +424,21 @@ function DiagnosisRun({
               {t("Home.Training.ReusedSearches", { searches: report.reusedSearches })}
             </Text>
           )}
-          {report.screened > 0 && (
+          {rates.moves.length > 0 && (
             <Stack gap={4}>
               <Group gap="md">
                 <Text size="sm" fw={600}>
                   {t("Home.Training.ScreenedBest", {
-                    hits: report.screenedBest,
-                    total: report.screened,
-                    percent: percentFormat.format(report.screenedBest / report.screened),
+                    hits: rates.best,
+                    total: rates.moves.length,
+                    percent: percentFormat.format(rates.best / rates.moves.length),
                   })}
                 </Text>
                 <Text size="sm" fw={600}>
                   {t("Home.Training.ScreenedNearBest", {
-                    hits: report.screenedNearBest,
-                    total: report.screened,
-                    percent: percentFormat.format(report.screenedNearBest / report.screened),
+                    hits: rates.nearBest,
+                    total: rates.moves.length,
+                    percent: percentFormat.format(rates.nearBest / rates.moves.length),
                   })}
                 </Text>
               </Group>
@@ -442,7 +456,8 @@ function DiagnosisRun({
                   </Table.Thead>
                   <Table.Tbody>
                     {TIMING_GROUPS.filter(
-                      (group) => group !== "untimed" || timingStats.has(group),
+                      (group) =>
+                        (group !== "untimed" && group !== "pressure") || timingStats.has(group),
                     ).map((group) => {
                       const counts = timingStats.get(group);
                       return (
@@ -504,12 +519,12 @@ function DiagnosisRun({
           )}
           {findings.length > 0 && (
             <Group align="end" gap="sm">
-              {timingStats.size > 1 && (
+              {timingGroups.size > 1 && (
                 <Select<TimingFilter>
                   label={t("Home.Training.FilterFindings")}
                   data={[
                     { value: "all", label: t("Home.Training.AllFindings") },
-                    ...TIMING_GROUPS.filter((group) => timingStats.has(group)).map((group) => ({
+                    ...TIMING_GROUPS.filter((group) => timingGroups.has(group)).map((group) => ({
                       value: group,
                       label: timingLabels[group],
                     })),
@@ -519,12 +534,12 @@ function DiagnosisRun({
                   onChange={(group) => group && setTimingFilter(group)}
                 />
               )}
-              {phaseStats.size > 1 && (
+              {phases.size > 1 && (
                 <Select<PhaseFilter>
                   label={t("Home.Training.FilterPhases")}
                   data={[
                     { value: "all", label: t("Home.Training.AllFindings") },
-                    ...GAME_PHASES.filter((phase) => phaseStats.has(phase)).map((phase) => ({
+                    ...GAME_PHASES.filter((phase) => phases.has(phase)).map((phase) => ({
                       value: phase,
                       label: phaseLabels[phase],
                     })),
@@ -579,12 +594,29 @@ function DiagnosisRun({
                           timingLabels[group],
                           timing &&
                             `${timing.estimated ? "≈ " : ""}${elapsedFormat.format(timing.elapsed)}`,
-                          group === "quick" &&
-                            timing?.clockBefore !== undefined &&
+                          timing?.clockBefore !== undefined &&
                             t("Home.Training.TimeBefore", {
                               time: elapsedFormat.format(timing.clockBefore),
                             }),
+                          timing?.window &&
+                            group === "pressure" &&
+                            t("Home.Training.PressureLimit", {
+                              time: elapsedFormat.format(timing.window.pressure),
+                            }),
+                          timing?.window &&
+                            group !== "pressure" &&
+                            timing.window.quick !== null &&
+                            t("Home.Training.QuickLimit", {
+                              time: elapsedFormat.format(timing.window.quick),
+                            }),
+                          timing?.window &&
+                            group !== "pressure" &&
+                            t("Home.Training.LongLimit", {
+                              time: elapsedFormat.format(timing.window.long),
+                            }),
                           phaseLabels[phase],
+                          isSupplemental(samples[finding.gameIndex], move.ply) &&
+                            t("Home.Training.Supplement"),
                           bookDeparture && t("Home.Training.FirstBookDeparture"),
                         ]
                           .filter(Boolean)

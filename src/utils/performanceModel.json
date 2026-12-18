@@ -1,0 +1,21 @@
+{
+  "multi": {
+    "rating": -0.6504,
+    "intercept": -2.8811,
+    "recapture": -1.1941,
+    "capture": -0.0261,
+    "choices": 0.3499,
+    "tempo": -0.186,
+    "gap": 3.1039,
+    "captureGap": -0.45,
+    "gapSquared": -1.9007
+  },
+  "single": {
+    "rating": -0.6735,
+    "intercept": -2.2379,
+    "recapture": -1.3022,
+    "capture": -0.1064,
+    "choices": 0.4404,
+    "tempo": -0.1932
+  }
+}

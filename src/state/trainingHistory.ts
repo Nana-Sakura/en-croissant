@@ -7,6 +7,7 @@ type TrainingHistoryEntry = {
     engineId: string;
     engineName: string;
     engineVersion: string;
+    sampling?: "primary";
     games: number;
     screened: number;
     best: number;

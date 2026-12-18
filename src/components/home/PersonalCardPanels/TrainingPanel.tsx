@@ -19,6 +19,7 @@ import useSWR from "swr";
 import { activeTabAtom, tabsAtom } from "@/state/atoms";
 import { createTab } from "@/utils/tabs";
 import {
+  formatMoveNumber,
   loadTrainingReview,
   TRAINING_GAME_LIMIT,
   trainingStartDate,
@@ -53,6 +54,8 @@ export default function TrainingPanel({ sources }: { sources: TrainingSource[] }
     unit: "second",
     maximumFractionDigits: 1,
   });
+  const pressure = data?.pressure;
+  const example = pressure?.example;
   const speedOptions: { value: TrainingSpeed; label: string }[] = [
     { value: "rapid", label: t("TimeControl.Rapid") },
     { value: "blitz", label: t("TimeControl.Blitz") },
@@ -129,6 +132,57 @@ export default function TrainingPanel({ sources }: { sources: TrainingSource[] }
               moves: data.totalMoves,
             })}
           </Text>
+          {pressure && (
+            <Paper p="sm" withBorder>
+              <Stack gap={4}>
+                <Text fw={600} size="sm">
+                  {t("Home.Training.PressureCoverage", {
+                    count: pressure.pressured,
+                    moves: pressure.moves,
+                  })}
+                </Text>
+                {pressure.median !== null && (
+                  <Text size="sm">
+                    {t("Home.Training.PressureStreak", {
+                      games: pressure.games,
+                      count: pressure.sustained,
+                      median: pressure.median,
+                    })}
+                  </Text>
+                )}
+                <Text size="xs" c="dimmed">
+                  {t("Home.Training.PressureDescription")}
+                </Text>
+                {example?.move.timing && (
+                  <Group gap="xs">
+                    <Button
+                      size="compact-sm"
+                      variant="light"
+                      loading={openingMove === example.identity}
+                      disabled={openingMove !== null}
+                      onClick={() => void openMove(example, { beforeMove: true })}
+                    >
+                      {t("Home.Training.PressureReview")}
+                    </Button>
+                    <Text size="xs" c="dimmed">
+                      {[
+                        example.game.date,
+                        example.game.time_control,
+                        `${formatMoveNumber(example.move.ply)} ${example.move.san}`,
+                        `${example.move.timing.estimated ? "≈ " : ""}${elapsedFormat.format(example.move.timing.elapsed)}`,
+                        example.move.timing.window &&
+                          t("Home.Training.PressureLimit", {
+                            time: elapsedFormat.format(example.move.timing.window.pressure),
+                          }),
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </Text>
+                  </Group>
+                )}
+              </Stack>
+            </Paper>
+          )}
           {!data.games && (
             <Text size="sm" c="dimmed">
               {t("Home.Personal.NoGames")}
@@ -136,7 +190,7 @@ export default function TrainingPanel({ sources }: { sources: TrainingSource[] }
           )}
           {data.games > 0 && !data.moves.length && (
             <Text size="sm" c="dimmed">
-              {t("Home.Training.NoTimedMoves")}
+              {t(data.timedMoves ? "Home.Training.NoLongThinks" : "Home.Training.NoTimedMoves")}
             </Text>
           )}
           <TrainingDiagnosis
@@ -153,7 +207,7 @@ export default function TrainingPanel({ sources }: { sources: TrainingSource[] }
           <Title order={4}>{t("Home.Training.LongestMoves")}</Title>
           {data.moves.map((entry) => {
             const { game, color, identity, move } = entry;
-            const notation = `${Math.ceil(move.ply / 2)}${color === "white" ? "." : "..."} ${move.san}`;
+            const notation = `${formatMoveNumber(move.ply)} ${move.san}`;
             const elapsed = elapsedFormat.format(move.elapsed);
             return (
               <Paper key={identity} p="sm" withBorder>
@@ -170,6 +224,13 @@ export default function TrainingPanel({ sources }: { sources: TrainingSource[] }
                       ) : (
                         <Text size="sm" c="dimmed">
                           {elapsed}
+                        </Text>
+                      )}
+                      {move.window && (
+                        <Text c="dimmed" size="xs">
+                          {t("Home.Training.LongLimit", {
+                            time: elapsedFormat.format(move.window.long),
+                          })}
                         </Text>
                       )}
                     </Group>

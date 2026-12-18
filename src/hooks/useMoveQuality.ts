@@ -16,6 +16,7 @@ import {
 import { getVariationLine } from "@/utils/chess";
 import { positionFromFen } from "@/utils/chessops";
 import { classifyMove, type MoveQualityResult } from "@/utils/classification";
+import { expectedPoints } from "@/utils/score";
 import { getNodeAtPath } from "@/utils/treeReducer";
 
 const EMPTY_LINES_MAP = atom<Map<string, BestMoves[]>>(new Map());
@@ -62,9 +63,27 @@ export function useMoveQuality(): DisplayedQuality | null {
 
     return useMemo<DisplayedQuality | null>(() => {
         if (!enabled || moves.length === 0 || !node.move) return null;
+        const [before] = positionFromFen(parentNode.fen);
+        const [after] = positionFromFen(node.fen);
+        const color = before?.turn ?? (node.halfMoves % 2 === 1 ? "white" : "black");
+        const reportEvaluation = node.reportEvaluation;
+        const reportBestPoints = reportEvaluation
+            ? expectedPoints(reportEvaluation.best, color)
+            : null;
+        const reportPlayedPoints = reportEvaluation
+            ? expectedPoints(reportEvaluation.played, color)
+            : null;
         const report: DisplayedQuality | null =
             node.reportQuality && node.reportQuality !== "none"
-                ? { quality: node.reportQuality, source: "report" }
+                ? {
+                      quality: node.reportQuality,
+                      source: "report",
+                      evaluation: reportEvaluation ?? undefined,
+                      loss:
+                          reportBestPoints !== null && reportPlayedPoints !== null
+                              ? Math.max(0, reportBestPoints - reportPlayedPoints)
+                              : undefined,
+                  }
                 : null;
         const requiredDepth = report
             ? Math.max(minDepth, (node.reportDepth ?? minDepth) + REPORT_DEPTH_MARGIN)
@@ -73,9 +92,6 @@ export function useMoveQuality(): DisplayedQuality | null {
             return report;
         }
 
-        const [before] = positionFromFen(parentNode.fen);
-        const [after] = positionFromFen(node.fen);
-        const color = before?.turn ?? (node.halfMoves % 2 === 1 ? "white" : "black");
         const qualifiedLines = (lines?.[0]?.depth ?? 0) >= minDepth ? lines : undefined;
         const nextLine = nextLines?.[0];
         const qualifiedNext = nextLine && nextLine.depth >= minDepth ? nextLine : undefined;
@@ -99,7 +115,8 @@ export function useMoveQuality(): DisplayedQuality | null {
             });
             if (
                 previous.evaluation &&
-                (!previousEvaluation || (previous.depth ?? 0) > (parentNode.reportDepth ?? minDepth))
+                (!previousEvaluation ||
+                    (previous.depth ?? 0) > (parentNode.reportDepth ?? minDepth))
             ) {
                 previousEvaluation = previous.evaluation;
             }

@@ -28,8 +28,8 @@ use crate::{
 
 const SCREEN_NODES: u32 = 30_000;
 const REVIEW_NODES: u32 = 120_000;
-const REVIEW_LIMIT: usize = 36;
-const SUPPLEMENTAL_REVIEW_LIMIT: usize = 6;
+const PRIMARY_REVIEW_SLOTS: usize = 36;
+const SUPPLEMENTAL_REVIEW_SLOTS: usize = 6;
 const NEAR_BEST_TOLERANCE: f32 = 3.0;
 const MAX_GAMES: usize = 100;
 const PRIMARY_SAMPLES_PER_GAME: usize = 3;
@@ -161,6 +161,12 @@ impl From<Comparison> for SearchResult {
 impl SearchResult {
     fn loss(&self) -> f32 {
         self.best_points - self.played_points
+    }
+
+    fn comparable(&self) -> bool {
+        // As in compareScores, a much better result in the restricted search
+        // means the unrestricted search did not establish a usable baseline.
+        self.loss() >= -NEAR_BEST_TOLERANCE
     }
 }
 
@@ -311,7 +317,8 @@ impl<'a> TrainingEngine<'a> {
             .get(..ply as usize)
             .filter(|moves| !moves.is_empty() && moves.len() <= 1024);
         if let (true, Some(identity), Some(history)) = (self.reuse, &self.identity, history) {
-            if let Some(result) = self.cache.lock().unwrap().find(identity, history, nodes) {
+            let cached = self.cache.lock().unwrap().find(identity, history, nodes);
+            if let Some(result) = cached.filter(SearchResult::comparable) {
                 self.reused_searches += 1;
                 return Ok(Some(result));
             }
@@ -326,7 +333,8 @@ impl<'a> TrainingEngine<'a> {
             };
             Ok(compare(process, fen, game, ply, nodes)
                 .await?
-                .map(SearchResult::from))
+                .map(SearchResult::from)
+                .filter(SearchResult::comparable))
         };
         let result = match run_until(deadline, cancelled, search).await {
             Ok(result) => result,
@@ -376,19 +384,22 @@ fn points(score: &ScoreValue, color: Color) -> f32 {
     }
 }
 
+fn loss_threshold(kind: TrainingCandidateKind, screening: bool) -> f32 {
+    match (kind, screening) {
+        (TrainingCandidateKind::LongThink, true) => 8.0,
+        (TrainingCandidateKind::LongThink, false) => 12.0,
+        (_, true) => 14.0,
+        (_, false) => 20.0,
+    }
+}
+
 fn finding_kind(
     candidate: TrainingCandidate,
     result: &SearchResult,
     screening: bool,
 ) -> Option<TrainingFindingKind> {
     let loss = result.loss();
-    let loss_threshold = match (candidate.kind, screening) {
-        (TrainingCandidateKind::LongThink, true) => 8.0,
-        (TrainingCandidateKind::LongThink, false) => 12.0,
-        (_, true) => 14.0,
-        (_, false) => 20.0,
-    };
-    if loss >= loss_threshold {
+    if loss >= loss_threshold(candidate.kind, screening) {
         return Some(TrainingFindingKind::Loss);
     }
     let tolerance = if screening { 5.0 } else { NEAR_BEST_TOLERANCE };
@@ -400,13 +411,6 @@ fn finding_kind(
 }
 
 fn exact_line(attrs: Vec<UciInfoAttribute>, fen: &Fen) -> Option<BestMoves> {
-    let score = attrs.iter().find_map(|attr| match attr {
-        UciInfoAttribute::Score(score) => Some(score),
-        _ => None,
-    })?;
-    if score.lower_bound == Some(true) || score.upper_bound == Some(true) {
-        return None;
-    }
     let line = parse_uci_attrs(attrs, fen, &[]).ok()?;
     (line.multipv == 1 && line.depth > 0).then_some(line)
 }
@@ -551,19 +555,61 @@ fn supplemental_targets(games: &[TrainingGameInput]) -> Vec<Target> {
         .collect()
 }
 
-fn review_order(mut losses: Vec<(Target, f32)>, good: Vec<Target>, limit: usize) -> Vec<Target> {
+// Protect the normal mix of errors and good long thinks in each pass. When
+// both passes are scheduled, leave any additional reviews until both have
+// screened their positions and filled their reserved review slots.
+enum ReviewPass<'a> {
+    Single,
+    Primary(&'a mut Vec<(Target, f32)>),
+    Supplemental(Vec<(Target, f32)>),
+}
+
+fn review_order(
+    mut losses: Vec<(Target, f32)>,
+    good: Vec<Target>,
+    pass: ReviewPass<'_>,
+) -> Vec<Target> {
+    let slots = match pass {
+        ReviewPass::Supplemental(_) => SUPPLEMENTAL_REVIEW_SLOTS,
+        _ => PRIMARY_REVIEW_SLOTS,
+    };
     losses.sort_by(|(_, a), (_, b)| b.total_cmp(a));
-    let mut losses = losses.into_iter().map(|(target, _)| target);
+    let mut losses = losses.into_iter();
     let mut good = good.into_iter();
-    (0..limit)
+    let mut order: Vec<_> = (0..slots)
         .map_while(|index| {
             if index % 3 == 2 {
-                good.next().or_else(|| losses.next())
+                good.next()
+                    .or_else(|| losses.next().map(|(target, _)| target))
             } else {
-                losses.next().or_else(|| good.next())
+                losses
+                    .next()
+                    .map(|(target, _)| target)
+                    .or_else(|| good.next())
             }
         })
-        .collect()
+        .collect();
+
+    // Only spend spare time on moves that already meet the stricter review
+    // threshold. These still need an independent review before producing a card.
+    let remaining =
+        losses.filter(|(target, loss)| *loss >= loss_threshold(target.candidate.kind, false));
+    match pass {
+        ReviewPass::Primary(deferred) => deferred.extend(remaining),
+        ReviewPass::Supplemental(mut deferred) => {
+            deferred.extend(remaining);
+            deferred.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+            order.extend(deferred.into_iter().map(|(target, _)| target));
+        }
+        ReviewPass::Single => order.extend(remaining.map(|(target, _)| target)),
+    }
+    order
+}
+
+// Primary review can finish after the original screening window. Give the
+// supplement two thirds of what is left to screen and reserve the rest for review.
+fn supplemental_deadlines(now: Instant, end: Instant) -> (Instant, Instant) {
+    (end - end.saturating_duration_since(now) / 3, end)
 }
 
 async fn diagnose(
@@ -584,14 +630,19 @@ async fn diagnose_since(
 ) -> TrainingAnalysis {
     let deadlines = (start + SCREEN_TIME, start + TOTAL_TIME);
     let supplemental = supplemental_targets(games);
-    let primary_progress = if supplemental.is_empty() { 1.0 } else { 0.8 };
+    let mut deferred = Vec::new();
+    let (primary_progress, pass) = if supplemental.is_empty() {
+        (1.0, ReviewPass::Single)
+    } else {
+        (0.8, ReviewPass::Primary(&mut deferred))
+    };
     let mut report = diagnose_targets(
         engine,
         games,
         targets(games),
         cancelled,
         deadlines,
-        REVIEW_LIMIT,
+        pass,
         |fraction| progress(fraction * primary_progress),
     )
     .await;
@@ -606,8 +657,8 @@ async fn diagnose_since(
         games,
         supplemental,
         cancelled,
-        deadlines,
-        SUPPLEMENTAL_REVIEW_LIMIT,
+        supplemental_deadlines(Instant::now(), deadlines.1),
+        ReviewPass::Supplemental(deferred),
         |fraction| progress(primary_progress + fraction * (1.0 - primary_progress)),
     )
     .await;
@@ -634,7 +685,7 @@ async fn diagnose_targets(
     targets: Vec<Target>,
     cancelled: &AtomicBool,
     (screening_deadline, deadline): (Instant, Instant),
-    review_limit: usize,
+    pass: ReviewPass<'_>,
     mut progress: impl FnMut(f32),
 ) -> TrainingAnalysis {
     let mut report = TrainingAnalysis::default();
@@ -676,7 +727,7 @@ async fn diagnose_targets(
         progress(0.6 * (index + 1) as f32 / targets.len() as f32);
     }
     report.screened_games = screened_games.len() as u32;
-    let shortlist = review_order(losses, good, review_limit);
+    let shortlist = review_order(losses, good, pass);
     report.shortlisted = shortlist.len() as u32;
     if shortlist.is_empty()
         || matches!(
@@ -804,6 +855,60 @@ mod tests {
     }
 
     #[test]
+    fn supplemental_screening_uses_remaining_time_without_extending_the_budget() {
+        let start = Instant::now();
+        let end = start + TOTAL_TIME;
+        let late = start + Duration::from_secs(60);
+        assert!(late > start + SCREEN_TIME);
+        let (screen, review) = supplemental_deadlines(late, end);
+        assert_eq!(screen, late + Duration::from_secs(20));
+        assert_eq!(review, end);
+        assert_eq!(supplemental_deadlines(end, end), (end, end));
+        assert_eq!(
+            supplemental_deadlines(end + Duration::from_secs(1), end),
+            (end, end)
+        );
+    }
+
+    #[test]
+    fn spare_reviews_follow_reserved_slots_and_require_the_final_loss_threshold() {
+        let target = |game: usize, kind| Target {
+            game,
+            candidate: TrainingCandidate { ply: 11, kind },
+        };
+        let ordinary = |game| target(game, TrainingCandidateKind::Ordinary);
+        let long = |game| target(game, TrainingCandidateKind::LongThink);
+        let mut losses: Vec<_> = (0..PRIMARY_REVIEW_SLOTS)
+            .map(|index| (ordinary(index), 40.0))
+            .collect();
+        losses.extend([
+            (ordinary(100), 20.0),
+            (ordinary(101), 19.9),
+            (long(102), 12.0),
+            (long(103), 11.9),
+        ]);
+        let mut deferred = Vec::new();
+        let primary = review_order(
+            losses.clone(),
+            Vec::new(),
+            ReviewPass::Primary(&mut deferred),
+        );
+        assert_eq!(primary.len(), PRIMARY_REVIEW_SLOTS);
+        assert_eq!(deferred.len(), 2);
+        let extra = (200..=200 + SUPPLEMENTAL_REVIEW_SLOTS)
+            .map(|index| (ordinary(index), 25.0))
+            .collect();
+        let supplemental = review_order(extra, Vec::new(), ReviewPass::Supplemental(deferred));
+        let games = |list: &[Target]| list.iter().map(|t| t.game).collect::<Vec<_>>();
+        assert_eq!(
+            games(&supplemental),
+            [200, 201, 202, 203, 204, 205, 206, 100, 102]
+        );
+        let single = review_order(losses, Vec::new(), ReviewPass::Single);
+        assert_eq!(games(&single[PRIMARY_REVIEW_SLOTS..]), [100, 102]);
+    }
+
+    #[test]
     fn supplemental_positions_run_after_all_primary_positions() {
         let game = |plies: &[u32]| TrainingGameInput {
             moves: Vec::new(),
@@ -828,6 +933,20 @@ mod tests {
         assert_eq!(extra.len(), 1);
         assert_eq!((extra[0].game, extra[0].candidate.ply), (0, 7));
         assert!(supplemental_targets(&[game(&[1, 3, 5, 3])]).is_empty());
+    }
+
+    #[test]
+    fn contradictory_restricted_searches_are_not_evidence_of_poor_play() {
+        let result = |score| {
+            SearchResult::from(Comparison {
+                best: line("info depth 14 score cp 0 pv e2e4").unwrap(),
+                played: line(&format!("info depth 14 score cp {score} pv d2d4")).unwrap(),
+                color: Color::White,
+            })
+        };
+        assert!(result(20).comparable());
+        assert!(!result(100).comparable());
+        assert!(result(-100).comparable());
     }
 
     #[test]

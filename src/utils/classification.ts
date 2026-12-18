@@ -15,7 +15,7 @@ import { SquareSet } from "chessops/squareSet";
 
 import type { BestMoves, ScoreValue } from "@/bindings";
 import type { Annotation } from "./annotation";
-import { getTerminalScore, getWinChance } from "./score";
+import { compareScores, expectedPoints, getTerminalScore } from "./score";
 
 const BACKRANK_WHITE = SquareSet.fromRank(7);
 const BACKRANK_BLACK = SquareSet.fromRank(0);
@@ -58,7 +58,7 @@ export const QUALITY_INFO: Record<MoveQuality, QualityInfo> = {
     great: { label: "Great", translationKey: "Great", color: "blue", annotation: "!" },
     best: { label: "Best", translationKey: "Best", color: "green", annotation: "" },
     excellent: { label: "Excellent", translationKey: "Excellent", color: "teal", annotation: "" },
-    good: { label: "Good", translationKey: "Good", color: "lime", annotation: "" },
+    good: { label: "Good", translationKey: "Good", color: "green", annotation: "" },
     inaccuracy: {
         label: "Inaccuracy",
         translationKey: "Inaccuracy",
@@ -74,11 +74,17 @@ export const QUALITY_INFO: Record<MoveQuality, QualityInfo> = {
 
 export type MoveEvaluation = { best: ScoreValue; played: ScoreValue };
 
+/** Preserve the decision the player faced, even after live analysis has moved on. */
+export type ReportEvaluation = MoveEvaluation & { bestUci?: string; runnerUp?: ScoreValue };
+
 export type MoveQualityResult = {
     quality: MoveQuality;
     bestUci?: string;
     bestSan?: string;
+    runnerUp?: ScoreValue;
     isBest?: boolean;
+    /** Difference from the best move in expected-score percentage points. */
+    loss?: number;
     evaluation?: MoveEvaluation;
     depth?: number;
 };
@@ -99,25 +105,41 @@ export interface ClassifyMoveInput {
     rating?: number | null;
 }
 
-// The expected-points model used by Chess.com is proprietary. Use a bounded Elo
-// adjustment to the local centipawn curve, with the same curve for both lines.
-function expectedPoints(score: ScoreValue, color: Color, rating: number): number {
-    const value = color === "white" ? score.value : -score.value;
-    if (score.type === "mate") return value > 0 ? 100 : value < 0 ? 0 : 50;
-    const scale = 1 + (rating - 1600) / 6000;
-    return getWinChance(value * scale);
+// The latest score decides whether the move holds equality. The last five
+// completed depths with the same leader tell us whether its edge is durable.
+// A newly comparable alternative always vetoes the award.
+function holdsEquality(best: BestMoves, color: Color, first: number, second: number): boolean {
+    if (first < 48 || first - second <= 3 || second >= 47) return false;
+    const clearEdge = (a: number, b: number) => b <= 45 && a - b >= 4.5;
+    const current = clearEdge(first, second);
+    const recent = best.recentScores;
+    if (!recent || recent.length !== 4 || best.depth < 16) return current;
+    let votes = Number(current);
+    for (const [a, b] of recent) {
+        const top = expectedPoints(a, color);
+        const runnerUp = expectedPoints(b, color);
+        if (top === null || runnerUp === null) return current;
+        if (clearEdge(top, runnerUp)) votes++;
+    }
+    return votes >= 3;
 }
 
 export function classifyMove(input: ClassifyMoveInput): MoveQualityResult {
     const { before, after, color } = input;
     const lines = input.prevLines ?? [];
-    const best = lines.find((line) => line.uciMoves.length > 0);
-    const playedLine =
-        lines.find((line) => line.uciMoves[0] === input.playedUci) ??
-        (input.playedSan ? lines.find((line) => line.sanMoves[0] === input.playedSan) : undefined);
-    const played = playedLine?.depth === best?.depth ? playedLine : undefined;
-    const isBest = best !== undefined && played === best;
+    const best = lines.find((line) => line.multipv === 1 && line.uciMoves.length > 0);
+    const candidates = lines.filter(
+        (line) => line.depth === best?.depth && line.uciMoves.length > 0,
+    );
+    const played =
+        candidates.find((line) => line.uciMoves[0] === input.playedUci) ??
+        (input.playedSan
+            ? candidates.find((line) => line.sanMoves[0] === input.playedSan)
+            : undefined);
     const terminalScore = getTerminalScore(after);
+    const checkmate =
+        terminalScore?.type === "mate" && expectedPoints(terminalScore, color) === 100;
+    const isBest = checkmate || (best !== undefined && played === best);
     const playedScore = terminalScore ?? played?.score.value ?? input.nextScore;
     const depth =
         best && playedScore
@@ -127,46 +149,46 @@ export function classifyMove(input: ClassifyMoveInput): MoveQualityResult {
             : undefined;
     const forced = before ? hasOnlyOneMove(before) : false;
     const bestScore = forced || isBest ? playedScore : best?.score.value;
+    const comparison = bestScore && playedScore && compareScores(bestScore, playedScore, color);
+    const alternative =
+        best &&
+        candidates.find((line) => line.multipv === 2 && line.uciMoves[0] !== best.uciMoves[0]);
+    const runnerUp = alternative?.score.value;
+    const alternativePoints = runnerUp ? expectedPoints(runnerUp, color) : null;
     const result = {
-        bestUci: best?.uciMoves[0],
-        bestSan: best?.sanMoves[0],
+        bestUci: checkmate ? input.playedUci : best?.uciMoves[0],
+        bestSan: checkmate ? (input.playedSan ?? undefined) : best?.sanMoves[0],
+        runnerUp: alternativePoints !== null && (!checkmate || played === best) ? runnerUp : undefined,
         isBest,
         depth,
-        evaluation: bestScore && playedScore ? { best: bestScore, played: playedScore } : undefined,
+        loss: comparison?.loss,
+        evaluation:
+            bestScore && playedScore && comparison
+                ? { best: bestScore, played: playedScore }
+                : undefined,
     };
     if (input.isBook) return { ...result, quality: "book" };
     if (forced) return { ...result, quality: "forced" };
-    if (!bestScore || !playedScore) return { ...result, quality: "none" };
+    if (!comparison || !bestScore || !playedScore) return { ...result, quality: "none" };
+    if (checkmate && played !== best) return { ...result, quality: "best" };
 
-    const rating = Math.max(800, Math.min(2800, input.rating || 1600));
-    const bestPoints = expectedPoints(bestScore, color, rating);
-    const playedPoints = expectedPoints(playedScore, color, rating);
-    const loss = Math.max(0, bestPoints - playedPoints);
-    const alternative =
-        best &&
-        lines.find(
-            (line) =>
-                line.depth === best.depth &&
-                line.uciMoves.length > 0 &&
-                line.uciMoves[0] !== best.uciMoves[0],
-        );
-    const alternativePoints = alternative
-        ? expectedPoints(alternative.score.value, color, rating)
-        : null;
+    const { best: bestPoints, played: playedPoints, loss } = comparison;
 
-    const minGap = 10 + (rating - 1600) / 400;
+    const minGap = 10;
     const previous = input.previousEvaluation;
-    const beforeOpportunity = previous ? expectedPoints(previous.best, color, rating) : null;
-    const afterOpportunity = previous ? expectedPoints(previous.played, color, rating) : null;
+    const beforeOpportunity = previous ? expectedPoints(previous.best, color) : null;
+    const afterOpportunity = previous ? expectedPoints(previous.played, color) : null;
     const offeredOpportunity =
         beforeOpportunity !== null &&
         afterOpportunity !== null &&
         afterOpportunity - beforeOpportunity >= minGap &&
         Math.abs(afterOpportunity - bestPoints) <= minGap;
 
-    if (best && played?.depth === best.depth) {
+    if (best && played) {
         const pointsWithoutPlayed = isBest ? alternativePoints : bestPoints;
-        const minMaterial = rating <= 1400 ? 200 : 300;
+        // PGN ratings can lower the material requirement for a declined exchange,
+        // but never change the value of the position or the cost of a mistake.
+        const minMaterial = input.rating && input.rating > 0 && input.rating <= 1400 ? 200 : 300;
         if (
             pointsWithoutPlayed !== null &&
             pointsWithoutPlayed < 95 &&
@@ -184,10 +206,7 @@ export function classifyMove(input: ClassifyMoveInput): MoveQualityResult {
         const gap = alternativePoints === null ? 0 : bestPoints - alternativePoints;
         // Close to equality, a smaller gap can still separate holding from conceding an edge.
         const onlyMoveHoldsEquality =
-            alternativePoints !== null &&
-            bestPoints >= 48 &&
-            alternativePoints <= 44 &&
-            gap >= 0.45 * minGap;
+            alternativePoints !== null && holdsEquality(best, color, bestPoints, alternativePoints);
         const onlyGoodMove =
             alternativePoints !== null &&
             gap >= minGap &&
@@ -217,17 +236,14 @@ export function classifyMove(input: ClassifyMoveInput): MoveQualityResult {
 
     if (
         isBest ||
-        (played &&
-            played.depth === best?.depth &&
-            playedScore.type === bestScore.type &&
-            playedScore.value === bestScore.value)
+        (played && playedScore.type === bestScore.type && playedScore.value === bestScore.value)
     ) {
         return { ...result, quality: "best", isBest: true };
     }
 
     if (loss >= 20) return { ...result, quality: "blunder" };
 
-    const winning = 75 + (1600 - rating) / 400;
+    const winning = 75;
     const missedOpportunity =
         offeredOpportunity &&
         beforeOpportunity < winning &&

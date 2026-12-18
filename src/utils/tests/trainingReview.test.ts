@@ -1,3 +1,6 @@
+import { Chess } from "chessops/chess";
+import { parseSan } from "chessops/san";
+import { createTimingWindow } from "../trainingTiming";
 import { INITIAL_FEN } from "chessops/fen";
 import { beforeEach, expect, test, vi } from "vitest";
 import type { NormalizedGame } from "@/bindings";
@@ -6,13 +9,15 @@ import { phaseAtPly } from "../phase";
 import {
     loadTrainingReview,
     preferOpeningDeparture,
+    primaryTrainingStats,
     reviewTrainingGame,
     sampleTrainingGame,
+    summarizeClockPressure,
     trainingStartDate,
     trainingTimingGroup,
 } from "../trainingReview";
 
-vi.mock("../db", () => ({ query_games: vi.fn() }));
+vi.mock("../db", () => ({ query_games: vi.fn<typeof query_games>() }));
 const queryGames = vi.mocked(query_games);
 const source = { file: "personal.db", player: "Alice" };
 
@@ -186,7 +191,9 @@ test("samples the player's long think and a quick decision only with enough know
     expect(departure.input.candidates).toEqual([
         { ply: 11, kind: "longThink" },
         { ply: 9, kind: "quick" },
-        { ply: 7, kind: "ordinary" },
+        { ply: 7, kind: "quick" },
+        // Replacing ply 13 frees a separated fourth slot.
+        { ply: 15, kind: "ordinary" },
     ]);
     for (const ply of [8, 9, 11, undefined, 99]) {
         expect(preferOpeningDeparture(sample, ply)).toBe(sample);
@@ -211,7 +218,12 @@ test("adds one separated quick sample and preserves the supplement when sampling
         "rapid",
     )!;
     review.identity = "coverage";
-    const times = new Map([[5, 60], [9, 1], [11, 2], [23, 4]]);
+    const times = new Map([
+        [5, 60],
+        [9, 1],
+        [11, 2],
+        [23, 4],
+    ]);
     const decisions = review.decisions.map((decision) => ({
         ...decision,
         timing: {
@@ -234,7 +246,21 @@ test("adds one separated quick sample and preserves the supplement when sampling
             ? { ...decision, timing: { ...decision.timing, clockBefore: 29 } }
             : decision,
     );
-    const fallback = sampleTrainingGame({ ...review, decisions: lowClockDecisions })!;
+    const pressured = sampleTrainingGame({ ...review, decisions: lowClockDecisions })!;
+    expect(pressured.input.candidates).toEqual([
+        ...sample.input.candidates.slice(0, 3),
+        { ply: 23, kind: "ordinary" },
+    ]);
+    const picked = pressured.review.decisions.find((move) => move.ply === 23);
+    expect(trainingTimingGroup(picked?.timing, review.initial)).toBe("pressure");
+    const fallback = sampleTrainingGame({
+        ...review,
+        decisions: decisions.map((decision) =>
+            decision.ply === 23
+                ? { ...decision, timing: { ...decision.timing, clockBefore: 60 } }
+                : decision,
+        ),
+    })!;
     expect(fallback.input.candidates).toEqual([
         ...sample.input.candidates.slice(0, 3),
         { ply: 25, kind: "ordinary" },
@@ -246,20 +272,116 @@ test("adds one separated quick sample and preserves the supplement when sampling
     ]);
     expect(preferOpeningDeparture(sample, 23).input.candidates).toEqual([
         ...sample.input.candidates.slice(0, 2),
-        { ply: 23, kind: "ordinary" },
-        { ply: 19, kind: "ordinary" },
+        { ply: 23, kind: "quick" },
+        // With no further quick candidate, the most distant eligible ply wins.
+        { ply: 15, kind: "ordinary" },
     ]);
+    const adjacent = preferOpeningDeparture(sample, 21).input.candidates;
+    expect(adjacent.slice(0, 3).map((c) => c.ply)).toEqual([5, 9, 21]);
+    expect(adjacent[3].ply).toBe(15);
+    const recalculated = preferOpeningDeparture(preferOpeningDeparture(sample, 21), 23);
+    expect(recalculated.input).toEqual(preferOpeningDeparture(sample, 23).input);
+    expect(
+        primaryTrainingStats(
+            [sample],
+            [
+                { gameIndex: 0, ply: 5, quality: "best" },
+                { gameIndex: 0, ply: 9, quality: "other" },
+                { gameIndex: 0, ply: 19, quality: "nearBest" },
+                { gameIndex: 0, ply: 23, quality: "other" },
+            ],
+        ),
+    ).toMatchObject({
+        games: 1,
+        best: 1,
+        nearBest: 2,
+        moves: [{ ply: 5 }, { ply: 9 }, { ply: 19 }],
+    });
 });
 
-test("timing groups distinguish the ten-second boundary, clock pressure and missing time", () => {
-    const timing = { ply: 10, san: "Be7", estimated: true, elapsed: 10, clockBefore: 107 };
-    expect(trainingTimingGroup(timing, 120)).toBe("quick");
-    expect(trainingTimingGroup({ ...timing, elapsed: 10.1 }, 120)).toBe("longThink");
-    expect(trainingTimingGroup({ ...timing, clockBefore: 29 }, 120)).toBe("ordinary");
-    expect(trainingTimingGroup({ ...timing, clockBefore: undefined }, 120)).toBe("ordinary");
-    expect(trainingTimingGroup({ ...timing, elapsed: 14 }, 600)).toBe("ordinary");
-    expect(trainingTimingGroup({ ...timing, elapsed: 15 }, 600)).toBe("longThink");
+test("the same move time depends on the clock, increment and legal options before the move", () => {
+    const quiet = Chess.default();
+    const tactical = Chess.default();
+    for (const move of ["e4", "d5", "Qh5", "Nf6"]) tactical.play(parseSan(tactical, move)!);
+    const group = (elapsed: number, clockBefore?: number, increment = 1, pos = quiet) => {
+        const timing = { elapsed, clockBefore };
+        const window = createTimingWindow(120, increment)(timing, pos);
+        return trainingTimingGroup({ ...timing, window }, 120);
+    };
+    expect(group(3, 107)).toBe("quick");
+    expect(group(7, 107)).toBe("quick");
+    expect(group(10, 107)).toBe("quick");
+    expect(group(3, 29)).toBe("ordinary");
+    expect(group(3, 5)).toBe("pressure");
+    expect(group(6, 7)).toBe("pressure");
+    expect(group(3)).toBe("ordinary");
+    expect(group(30)).toBe("longThink");
+    expect(group(10.5, 107)).toBe("ordinary");
+    expect(group(10.5, 107, 1, tactical)).toBe("quick");
+    expect(group(10, 107, 10)).toBe("quick");
+    expect(group(10, 42)).toBe("longThink");
     expect(trainingTimingGroup(undefined, 120)).toBe("untimed");
+});
+
+test("only earlier decisions outside time pressure can change the pace baseline", () => {
+    const before = Chess.default();
+    before.fullmoves = 10;
+    function windowAfter(earlier: number, now: number, clockBefore = 107) {
+        const next = createTimingWindow(120, 1);
+        for (let i = 0; i < 5; i++) next({ elapsed: earlier, clockBefore }, before);
+        return next({ elapsed: now, clockBefore: 107 }, before);
+    }
+    expect(windowAfter(2, 1)).toEqual(windowAfter(2, 50));
+    expect(windowAfter(2, 5).long).toBeLessThan(windowAfter(7, 5).long);
+    expect(windowAfter(1, 5, 9)).toEqual(windowAfter(7, 5, 9));
+});
+
+test("clock pressure covers all decisions and identifies the lead-up to the first sustained run", () => {
+    const review = reviewTrainingGame(
+        game({
+            time_control: "120+1",
+            moves: "1. e4 {[%clk 0:01:40]} e5 2. Nf3 {[%clk 0:01:30]} Nc6 3. Bb5 {[%clk 0:00:09]} a6 4. Ba4 {[%clk 0:00:08]} Nf6 5. O-O {[%clk 0:00:08]} Be7 6. Re1 {[%clk 0:00:07]} b5 1-0",
+        }),
+        source,
+        "bullet",
+    )!;
+    const sample = sampleTrainingGame(review)!;
+    expect(summarizeClockPressure([sample])).toMatchObject({
+        pressured: 3,
+        moves: 6,
+        sustained: 1,
+        median: 4,
+        games: 1,
+        example: { move: { ply: 5, san: "Bb5" } },
+    });
+    expect(sample.input.candidates.some((m) => m.kind === "quick")).toBe(false);
+    expect(review.decisions[2].timing?.window).toBeUndefined();
+    expect(sample.review.decisions[2].timing?.window).toBeDefined();
+    const missing = review.decisions.map((m) => (m.ply === 9 ? { ...m, timing: undefined } : m));
+    expect(
+        summarizeClockPressure([sampleTrainingGame({ ...review, decisions: missing })!]),
+    ).toMatchObject({ pressured: 2, moves: 5, sustained: 0, median: null, example: undefined });
+});
+
+test("a neutral pick preserves coverage in games without a long think", () => {
+    const review = reviewTrainingGame(
+        game({
+            moves: "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O 9. h3 Na5 10. Bc2 c5 11. d4 Qc7 12. Nbd2 Bd7 13. Nf1 1-0",
+        }),
+        source,
+        "rapid",
+    )!;
+    const decisions = review.decisions.map((m) => ({
+        ...m,
+        timing: { ...m, elapsed: 3, clockBefore: 450, estimated: false },
+    }));
+    const sample = sampleTrainingGame({ ...review, decisions })!;
+    expect(sample.longThink).toBeUndefined();
+    expect(sample.input.candidates).toHaveLength(4);
+    expect(sample.input.candidates.every((m) => m.kind === "quick")).toBe(true);
+    const planned = preferOpeningDeparture(sample, 3);
+    expect(planned.input.candidates[2].ply).toBe(3);
+    expect(new Set(planned.input.candidates.map((m) => m.ply)).size).toBe(4);
 });
 
 test("untimed games can contribute an ordinary decision and illegal moves cannot enter the engine", () => {
@@ -294,4 +416,54 @@ test("gives the endgame its share of general samples and counts legal middlegame
         capture: { available: 5, played: 2 },
         queenTrade: { available: 0, played: 0 },
     });
+});
+
+test("an opening or general pick that took a long think uses the long-think thresholds", () => {
+    const review = reviewTrainingGame(
+        game({
+            moves: "1. e4 {[%emt 0:00:40]} e5 2. Nf3 {[%emt 0:00:35]} Nc6 3. Bb5 {[%emt 0:00:30]} a6 1-0",
+        }),
+        source,
+        "rapid",
+    )!;
+    const sample = sampleTrainingGame(review)!;
+    expect(sample.input.candidates.map(({ kind }) => kind)).toEqual(["longThink", "longThink"]);
+    const otherPly = sample.generalPly === 3 ? 5 : 3;
+    expect(preferOpeningDeparture(sample, otherPly).input.candidates).toEqual([
+        { ply: 1, kind: "longThink" },
+        { ply: otherPly, kind: "longThink" },
+    ]);
+});
+
+test("a game played entirely within ten seconds has coverage but no long-think card", async () => {
+    const quick = game({ moves: "1. e4 {[%clk 0:09:57]} e5 2. Nf3 {[%clk 0:09:47]} Nc6 1-0" });
+    queryGames.mockResolvedValueOnce({ data: [quick], count: null });
+    const result = await loadTrainingReview([source], "rapid", "2026.11.01");
+    expect(result.timedMoves).toBe(2);
+    expect(result.samples).toHaveLength(1);
+    expect(result.moves).toEqual([]);
+});
+
+test("the supplement prefers a quick move allowing mate even if the opponent missed it", () => {
+    const review = reviewTrainingGame(
+        game({
+            moves: "1. Nf3 Nc6 2. Ng1 Nb8 3. Nf3 Nc6 4. Ng1 Nb8 5. f3 e5 6. a3 d6 7. b3 a6 8. c3 b6 9. g4 h6 10. e3 1-0",
+        }),
+        source,
+        "rapid",
+    )!;
+    const times = new Map([
+        [5, 45],
+        [9, 1],
+        [13, 2],
+        [17, 9],
+    ]);
+    const decisions = review.decisions.map((move) => ({
+        ...move,
+        timing: { ...move, elapsed: times.get(move.ply) ?? 12, clockBefore: 360, estimated: false },
+    }));
+    const sample = sampleTrainingGame({ ...review, decisions })!;
+    const planned = preferOpeningDeparture(sample, 1);
+    expect(planned.input.candidates.map((move) => move.ply)).toEqual([5, 9, 1, 17]);
+    expect(planned.input.moves[16]).toBe("g2g4");
 });

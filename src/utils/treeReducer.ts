@@ -3,7 +3,7 @@ import type { Move } from "chessops";
 import { INITIAL_FEN } from "chessops/fen";
 import type { Outcome, Score } from "@/bindings";
 import { type Annotation, isBasicAnnotation } from "./annotation";
-import { annotationForQuality, type MoveEvaluation, type MoveQuality } from "./classification";
+import { annotationForQuality, type MoveQuality, type ReportEvaluation } from "./classification";
 import { positionFromFen } from "./chessops";
 
 export interface TreeState {
@@ -28,7 +28,7 @@ export interface TreeNode {
     engineAnnotation?: Annotation | null;
     engineQuality?: MoveQuality;
     /** Scores from the same report run. Null indicates an unevaluated move. */
-    reportEvaluation?: MoveEvaluation | null;
+    reportEvaluation?: ReportEvaluation | null;
     reportQuality?: MoveQuality;
     /** Depth of the evidence used to grade the move, independent of live position depth. */
     reportDepth?: number;

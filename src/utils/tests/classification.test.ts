@@ -1,11 +1,11 @@
-import type { ScoreValue } from "@/bindings";
+import type { BestMoves } from "@/bindings";
 import { Chess, parseUci } from "chessops";
 import { parseSan } from "chessops/san";
 import { expect, test } from "vitest";
 import { positionFromFen } from "../chessops";
 import { classifyMove, offersMaterial } from "../classification";
 
-const cp = (value: number): ScoreValue => ({ type: "cp", value });
+const cp = (value: number) => ({ type: "cp" as const, value });
 
 const line = (uci: string, value: number, multipv = 1, san = uci) => ({
     nodes: 1000,
@@ -45,6 +45,21 @@ test("good loss is good", () => {
             prevLines: [line("e2e4", 0), line("d2d4", -50, 2)],
         }).quality,
     ).toBe("good");
+});
+
+test("excellent and good expose a continuous score loss around their label boundary", () => {
+    const classify = (played: number) =>
+        classifyMove({
+            playedUci: "d2d4",
+            color: "white",
+            prevLines: [line("e2e4", 0), line("d2d4", played, 2)],
+        });
+    const excellent = classify(-21);
+    const good = classify(-22);
+    expect(excellent.quality).toBe("excellent");
+    expect(good.quality).toBe("good");
+    expect(excellent.loss).toBeLessThan(good.loss!);
+    expect(good.loss! - excellent.loss!).toBeLessThan(0.1);
 });
 
 test("inaccuracy, mistake and blunder thresholds", () => {
@@ -264,7 +279,9 @@ test("a stale played PV uses the next-position score at its effective depth", ()
 });
 
 test("18.Nf1 stays best when comparable alternatives are winning", () => {
-    const [before] = positionFromFen("r1b2rk1/2p2p2/p3p2p/1p1pP3/5P1q/3B2N1/PPPQ2Pn/2K1R2R w - - 0 18");
+    const [before] = positionFromFen(
+        "r1b2rk1/2p2p2/p3p2p/1p1pP3/5P1q/3B2N1/PPPQ2Pn/2K1R2R w - - 0 18",
+    );
     expect(
         classifyMove({
             before,
@@ -284,4 +301,122 @@ test("a temporary material drop in an equal trade is not an offer", () => {
         position.play(parseSan(position, san)!);
     }
     expect(offersMaterial(position, ["b4c3", "d2c3"], 300)).toBe(false);
+});
+
+test("PGN ratings do not move the threshold for a mistake or a critical defense", () => {
+    for (const rating of [900, 1600, 2500]) {
+        const input = {
+            color: "white",
+            rating,
+            prevLines: [line("e2e4", 0), line("d2d4", -110, 2)],
+        } as const;
+        expect(classifyMove({ ...input, playedUci: "d2d4" }).quality).toBe("inaccuracy");
+        expect(classifyMove({ ...input, playedUci: "e2e4" }).quality).toBe("great");
+    }
+});
+
+test("a stale or absent runner-up cannot be replaced by the third choice", () => {
+    const input = { playedUci: "e2e4", color: "white" } as const;
+    const first = line("e2e4", 0);
+    const second = line("d2d4", -20, 2);
+    const third = line("b1c3", -400, 3);
+    for (const prevLines of [
+        [first, third],
+        [first, { ...second, depth: 19 }, third],
+        [first, { ...second, uciMoves: first.uciMoves }, third],
+        [third, second, first],
+    ]) {
+        expect(classifyMove({ ...input, prevLines }).quality).toBe("best");
+    }
+    expect(classifyMove({ ...input, playedUci: "d2d4", prevLines: [second, third] }).quality).toBe(
+        "none",
+    );
+});
+
+test("Stockfish 19 keeps 12...d5 critical through small runner-up fluctuations", () => {
+    // Complete MultiPV iterations at depths 12–26, white-relative centipawns.
+    const scores = [
+        [1, 68],
+        [-12, 57],
+        [0, 54],
+        [1, 60],
+        [1, 65],
+        [-3, 67],
+        [0, 50],
+        [-3, 50],
+        [0, 71],
+        [-2, 73],
+        [1, 55],
+        [0, 45],
+        [0, 61],
+        [0, 60],
+        [-1, 48],
+    ];
+    for (let i = 4; i < scores.length; i++) {
+        const depth = 12 + i;
+        const recentScores: BestMoves["recentScores"] = scores
+            .slice(i - 4, i)
+            .reverse()
+            .map(([a, b]) => [cp(a), cp(b)]);
+        const input = {
+            color: "black" as const,
+            playedUci: "d7d5",
+            prevLines: [
+                { ...line("d7d5", scores[i][0]), depth, recentScores },
+                { ...line("f6f5", scores[i][1], 2), depth },
+            ],
+        };
+        expect(classifyMove(input).quality).toBe("great");
+        // A genuinely comparable new defense takes precedence immediately.
+        expect(
+            classifyMove({
+                ...input,
+                prevLines: [input.prevLines[0], { ...line("f6f5", 10, 2), depth }],
+            }).quality,
+        ).toBe("best");
+    }
+});
+
+test("one borderline spike cannot establish an only move, but a decisive gap can", () => {
+    const recentScores: BestMoves["recentScores"] = Array.from({ length: 4 }, () => [
+        cp(0),
+        cp(-5),
+    ]);
+    const first = { ...line("e2e4", 0), recentScores };
+    const input = { playedUci: "e2e4", color: "white" } as const;
+    expect(classifyMove({ ...input, prevLines: [first, line("d2d4", -70, 2)] }).quality).toBe(
+        "best",
+    );
+    expect(classifyMove({ ...input, prevLines: [first, line("d2d4", -400, 2)] }).quality).toBe(
+        "great",
+    );
+});
+
+test("incomparable scores leave the move ungraded and out of the report", () => {
+    for (const nextScore of [
+        cp(200),
+        cp(Number.NaN),
+        { type: "dtz", value: -10 } as const,
+        { type: "mate", value: 0 } as const,
+    ]) {
+        const verdict = classifyMove({
+            playedUci: "d2d4",
+            color: "white",
+            prevLines: [line("e2e4", 0)],
+            nextScore,
+        });
+        expect(verdict.quality).toBe("none");
+        expect(verdict.evaluation).toBeUndefined();
+    }
+});
+
+test("checkmate on the board proves optimal play even when absent from the search", () => {
+    const after = Chess.default();
+    for (const san of ["f3", "e5", "g4", "Qh4#"]) after.play(parseSan(after, san)!);
+    const input = { after, playedUci: "d8h4", color: "black" } as const;
+    for (const prevLines of [[], [line("d7d5", 0)]]) {
+        const verdict = classifyMove({ ...input, prevLines });
+        expect(verdict).toMatchObject({ isBest: true, bestUci: "d8h4", quality: "best" });
+        expect(verdict.evaluation?.best).toEqual({ type: "mate", value: -1 });
+    }
 });

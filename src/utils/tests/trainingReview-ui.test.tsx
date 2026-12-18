@@ -7,12 +7,21 @@ import { createRoot } from "react-dom/client";
 import { I18nextProvider } from "react-i18next";
 import { SWRConfig } from "swr";
 import { expect, test, vi } from "vitest";
-import type { NormalizedGame, Result, Token, TrainingAnalysis, TrainingOpening } from "@/bindings";
+import type {
+  commands,
+  events,
+  NormalizedGame,
+  Result,
+  Token,
+  TrainingAnalysis,
+  TrainingOpening,
+} from "@/bindings";
 import TrainingDiagnosis from "@/components/home/PersonalCardPanels/TrainingDiagnosis";
 import TrainingHistory from "@/components/home/PersonalCardPanels/TrainingHistory";
 import TrainingPanel from "@/components/home/PersonalCardPanels/TrainingPanel";
 import { activeTabAtom, tabsAtom } from "@/state/atoms";
 import zh from "@/translation/zh-CN.json";
+import type { query_games } from "@/utils/db";
 import { trainingPractice } from "@/utils/trainingPractice";
 import { reviewTrainingGame, sampleTrainingGame } from "@/utils/trainingReview";
 
@@ -26,12 +35,14 @@ const {
   openUrl,
   inspectTrainingOpenings,
 } = vi.hoisted(() => ({
-  navigate: vi.fn(),
-  lexPgn: vi.fn(),
-  queryGames: vi.fn(),
-  analyzeTrainingPositions: vi.fn(),
-  cancelAnalysis: vi.fn().mockResolvedValue({ status: "ok", data: null }),
-  clearProgress: vi.fn().mockResolvedValue(undefined),
+  navigate: vi.fn<() => void>(),
+  lexPgn: vi.fn<typeof commands.lexPgn>(),
+  queryGames: vi.fn<typeof query_games>(),
+  analyzeTrainingPositions: vi.fn<typeof commands.analyzeTrainingPositions>(),
+  cancelAnalysis: vi
+    .fn<typeof commands.cancelAnalysis>()
+    .mockResolvedValue({ status: "ok", data: null }),
+  clearProgress: vi.fn<typeof commands.clearProgress>().mockResolvedValue(undefined),
   openUrl: vi.fn<(url: string) => Promise<void>>().mockResolvedValue(undefined),
   inspectTrainingOpenings: vi.fn<(games: string[][]) => Promise<(TrainingOpening | null)[]>>(
     async (games) => games.map(() => null),
@@ -47,9 +58,13 @@ vi.mock("@/bindings", () => ({
     inspectTrainingOpenings,
     cancelAnalysis,
     clearProgress,
-    getProgress: vi.fn().mockResolvedValue(null),
+    getProgress: vi.fn<typeof commands.getProgress>().mockResolvedValue(null),
   },
-  events: { progressEvent: { listen: vi.fn().mockResolvedValue(() => undefined) } },
+  events: {
+    progressEvent: {
+      listen: vi.fn<typeof events.progressEvent.listen>().mockResolvedValue(() => undefined),
+    },
+  },
 }));
 vi.mock("@/state/atoms", async (importOriginal) => {
   const { atom } = await import("jotai");
@@ -245,6 +260,76 @@ test("partial Rapid results can reopen the original black move or start one ply 
   }
 });
 
+test("clock pressure is visible without engine analysis and does not trigger quick-play coaching", async () => {
+  const game: NormalizedGame = {
+    id: 72,
+    fen: INITIAL_FEN,
+    site: "Chess.com",
+    event: "Live Chess",
+    white: "Alice",
+    black: "Bob",
+    result: "1-0",
+    time_control: "600",
+    moves:
+      "1. e4 {[%clk 0:09:57]} e5 2. Nf3 {[%clk 0:00:23]} Nc6 3. Bb5 {[%clk 0:00:21]} a6 4. Ba4 {[%clk 0:00:19]} Nf6 5. O-O {[%clk 0:00:18]} Be7 1-0",
+  };
+  queryGames.mockResolvedValueOnce({ data: [game], count: null });
+  analyzeTrainingPositions.mockResolvedValueOnce({
+    status: "ok",
+    data: {
+      status: "complete",
+      screened: 1,
+      screenedGames: 1,
+      screenedBest: 0,
+      screenedNearBest: 0,
+      reusedSearches: 0,
+      screenedMoves: [{ gameIndex: 0, ply: 9, quality: "other" }],
+      shortlisted: 1,
+      reviewed: 1,
+      findings: [
+        {
+          gameIndex: 0,
+          ply: 9,
+          kind: "loss",
+          loss: 25,
+          depth: 12,
+          bestLine: ["d3"],
+          playedLine: ["O-O"],
+        },
+      ],
+    },
+  });
+  const { store, container, render, buttons, cleanup } = await setupTrainingUi();
+  try {
+    await render(<TrainingPanel sources={[{ file: "personal.db", player: "Alice" }]} />);
+    expect(container.textContent).toContain("读秒下的决策 · 3 / 5 手");
+    expect(container.textContent).toContain("第 3 回合");
+    expect(buttons("回看读秒前五手")).toHaveLength(1);
+    await act(async () => buttons("分析关键局面")[0]?.click());
+    expect(container.textContent).toContain("读秒中 · ≈ 1秒 · 落子前剩 19秒 · 读秒线 ≤ 30秒");
+    expect(container.textContent).not.toContain("快走前检查对手的威胁");
+    expect(container.querySelector('[aria-label="着法用时"] tbody')?.textContent).toContain(
+      "读秒中0 / 1",
+    );
+    lexPgn.mockResolvedValueOnce({
+      status: "ok",
+      data: [
+        ...["e4", "e5", "Nf3", "Nc6", "Bb5", "a6", "Ba4", "Nf6", "O-O", "Be7"].map(
+          (san): Token => ({ type: "San", value: san }),
+        ),
+        { type: "Outcome", value: "1-0" },
+      ],
+    });
+    await act(async () => buttons("回看读秒前五手")[0]?.click());
+    const tab = store.get(tabsAtom).find(({ value }) => value === store.get(activeTabAtom));
+    expect(tab?.gameOrigin).toMatchObject({ gameId: 72 });
+    expect(JSON.parse(sessionStorage.getItem(tab!.value)!).state.position).toEqual([0, 0]);
+  } finally {
+    cleanup();
+    sessionStorage.clear();
+  }
+});
+
 test("review cards can be sorted and filtered by actual move time, including ordinary samples", async () => {
   const game: NormalizedGame = {
     id: 38,
@@ -259,7 +344,7 @@ test("review cards can be sorted and filtered by actual move time, including ord
     moves:
       "1. e4 e5 {[%clk 0:01:55]} 2. Nf3 Nc6 {[%clk 0:01:51]} " +
       "3. Bb5 a6 {[%clk 0:01:49]} 4. Ba4 Nf6 {[%clk 0:01:47]} " +
-      "5. O-O Be7 {[%clk 0:01:38]} 6. Re1 b5 {[%clk 0:01:38]} 1-0",
+      "5. O-O Be7 {[%clk 0:01:45]} 6. Re1 b5 {[%clk 0:01:45]} 1-0",
   };
   const review = reviewTrainingGame(game, { file: "personal.db", player: "Alice" }, "bullet");
   const sample = review && sampleTrainingGame(review);
@@ -272,7 +357,7 @@ test("review cards can be sorted and filtered by actual move time, including ord
   expect(newerSample?.input.candidates).toEqual([{ ply: 2, kind: "ordinary" }]);
   expect(sample?.input.candidates).toEqual([
     { ply: 12, kind: "quick" },
-    { ply: 10, kind: "ordinary" },
+    { ply: 10, kind: "quick" },
   ]);
   analyzeTrainingPositions.mockResolvedValueOnce({
     status: "ok",
@@ -355,7 +440,9 @@ test("review cards can be sorted and filtered by actual move time, including ord
     await act(async () => buttons("分析关键局面")[0]?.click());
     expect(cardOrder()).toEqual(["6... b5", "1... e5", "5... Be7"]);
     expect(container.textContent).toContain("复用了 2 次引擎比较");
-    expect(container.textContent).toContain("余时充足时的快走 · ≈ 10秒 · 落子前剩 107秒");
+    expect(container.textContent).toContain(
+      "余时充足时的快走 · ≈ 3秒 · 落子前剩 107秒 · 快走 ≤ 10秒",
+    );
     expect(container.querySelector('[aria-label="着法用时"] tbody')?.textContent).toContain(
       "余时充足时的快走0 / 2（0%）0 / 2（0%）",
     );
@@ -536,5 +623,81 @@ test("reuses the persisted analysis and keeps one history entry per day and scop
     }
   } finally {
     first.cleanup();
+  }
+});
+
+test("risk-selected moves stay in coverage and review cards but do not lower saved rates", async () => {
+  const game: NormalizedGame = {
+    id: 42,
+    fen: INITIAL_FEN,
+    site: "Chess.com",
+    event: "Live Chess",
+    white: "Alice",
+    black: "Bob",
+    result: "1-0",
+    time_control: "600",
+    moves:
+      "1. Nf3 Nc6 2. Ng1 Nb8 3. Nf3 {[%emt 0:00:30]} Nc6 4. Ng1 Nb8 " +
+      "5. f3 {[%clk 0:08:30]} e5 6. a3 {[%clk 0:08:29]} d6 7. b3 {[%clk 0:08:27]} a6 " +
+      "8. c3 {[%clk 0:08:24]} b6 9. g4 {[%clk 0:08:15]} h6 10. e3 {[%clk 0:08:08]} 1-0",
+  };
+  const review = reviewTrainingGame(game, { file: "personal.db", player: "Alice" }, "rapid")!;
+  const sample = sampleTrainingGame(review)!;
+  const picks = sample.input.candidates;
+  expect(picks).toHaveLength(4);
+  const supplement = picks[3].ply;
+  const san = sample.review.mainline[supplement - 1];
+  analyzeTrainingPositions.mockResolvedValueOnce({
+    status: "ok",
+    data: {
+      status: "complete",
+      screened: 4,
+      screenedGames: 1,
+      screenedBest: 3,
+      screenedNearBest: 3,
+      screenedMoves: picks.map(({ ply }) => ({
+        gameIndex: 0,
+        ply,
+        quality: ply === supplement ? "other" : "best",
+      })),
+      shortlisted: 1,
+      reviewed: 1,
+      findings: [
+        {
+          gameIndex: 0,
+          ply: supplement,
+          kind: "loss",
+          loss: 32,
+          depth: 16,
+          bestLine: ["e3"],
+          playedLine: [san],
+        },
+      ],
+    },
+  });
+  const view = await setupTrainingUi();
+  try {
+    await view.render(
+      <>
+        <TrainingDiagnosis
+          samples={[sample]}
+          scope="risk"
+          openingMove={null}
+          openMove={async () => {}}
+        />
+        <TrainingHistory scope="risk" />
+      </>,
+    );
+    await act(async () => view.buttons("分析关键局面")[0]?.click());
+    expect(view.container.textContent).toContain("已筛查 4 / 4 个局面");
+    expect(view.container.textContent).toContain("命中引擎首选 · 3 / 3（100%）");
+    expect(view.container.textContent).toContain("接近首选 · 3 / 3（100%）");
+    expect(view.container.querySelector('[aria-label="训练记录"] tbody')?.textContent).toContain(
+      "3 / 3（100%）",
+    );
+    expect(view.buttons("在分析中打开")).toHaveLength(1);
+    expect(view.container.textContent).toContain("· 补查");
+  } finally {
+    view.cleanup();
   }
 });

@@ -815,6 +815,10 @@ function addAnalysis(
             cur.engineAnnotation = null;
             cur.book = quality.quality === "book";
             cur.reportEvaluation = quality.evaluation ?? null;
+            if (cur.reportEvaluation && !cur.book && quality.quality !== "forced" && quality.bestUci) {
+                cur.reportEvaluation.bestUci = quality.bestUci;
+                if (quality.runnerUp) cur.reportEvaluation.runnerUp = quality.runnerUp;
+            }
             const annotation = annotationForQuality(quality.quality);
             if (annotation && !cur.annotations.includes(annotation)) {
                 cur.annotations = [...cur.annotations, annotation];

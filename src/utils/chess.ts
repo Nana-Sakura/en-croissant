@@ -14,13 +14,13 @@ import { type Chess, normalizeMove } from "chessops/chess";
 import { INITIAL_FEN, makeFen, parseFen } from "chessops/fen";
 import { isPawns, parseComment } from "chessops/pgn";
 import { makeSan, parseSan } from "chessops/san";
-import { commands, type Outcome, type Score, type Token } from "@/bindings";
+import { commands, type Outcome, type Score, type ScoreValue, type Token } from "@/bindings";
 import { ANNOTATION_INFO, isBasicAnnotation, NAG_INFO } from "./annotation";
 import { parseSanOrUci, positionFromFen } from "./chessops";
-import type { MoveEvaluation } from "./classification";
+import { type MoveQuality, QUALITY_INFO } from "./classification";
 import { harmonicMean, isPrefix, mean } from "./misc";
 import { type GamePhase, getGamePhases, phaseAtPly } from "./phase";
-import { estimatePerformanceRating } from "./performance";
+import { inferPerformanceProfile, type PerformanceMove } from "./performance";
 import {
     formatScore,
     getAccuracy,
@@ -67,6 +67,47 @@ export const makeClk = (seconds: number): string => {
     })}`;
 };
 
+// [%ecq 1 quality depth [best played [bestUci [runnerUp]]]] is independent of
+// live [%eval] updates. Scores are white-relative centipawns or #mate distances.
+function reportMarkup(node: TreeNode): string {
+    if (!node.move || !node.reportQuality) return "";
+    const { reportEvaluation: pair, reportQuality, reportDepth } = node;
+    const score = (s: ScoreValue) => (s.type === "mate" ? `#${s.value}` : String(s.value));
+    const fields = ["[%ecq", "1", reportQuality, reportDepth?.toString() ?? "-"];
+    if (pair) {
+        fields.push(score(pair.best), score(pair.played));
+        if (pair.bestUci) {
+            fields.push(pair.bestUci);
+            if (pair.runnerUp) fields.push(score(pair.runnerUp));
+        }
+    }
+    return `${fields.join(" ")}] `;
+}
+
+function readReportMarkup(node: TreeNode, text: string): string {
+    if (!node.move || !text.includes("[%ecq ")) return text;
+    const score = (raw: string): ScoreValue =>
+        raw.startsWith("#")
+            ? { type: "mate", value: Number(raw.slice(1)) }
+            : { type: "cp", value: Number(raw) };
+    // Leave unsupported formats and unknown grades intact as user comments.
+    return text.replace(
+        /\[%ecq 1 ([a-z]+) (-|\d{1,5})(?: (#?-?\d{1,9}) (#?-?\d{1,9})(?: ([a-h][1-8][a-h][1-8][qrbn]?)(?: (#?-?\d{1,9}))?)?)?\]/g,
+        (match, quality, depth, best, played, bestUci, runnerUp) => {
+            if (!Object.hasOwn(QUALITY_INFO, quality)) return match;
+            node.reportQuality = quality as MoveQuality;
+            node.book = quality === "book";
+            node.reportDepth = depth === "-" ? undefined : Number(depth);
+            node.reportEvaluation = best ? { best: score(best), played: score(played) } : null;
+            if (node.reportEvaluation && bestUci) {
+                node.reportEvaluation.bestUci = bestUci;
+                if (runnerUp) node.reportEvaluation.runnerUp = score(runnerUp);
+            }
+            return "";
+        },
+    );
+}
+
 export function getMoveText(
     tree: TreeNode,
     opt: {
@@ -108,6 +149,7 @@ export function getMoveText(
         let content = "{";
 
         if (opt.extraMarkups) {
+            content += reportMarkup(tree);
             if (tree.score !== null) {
                 if (tree.score.value.type === "cp") {
                     content += `[%eval ${formatScore(tree.score.value)}${tree.depth !== null ? `,${tree.depth}` : ""}] `;
@@ -408,7 +450,7 @@ export function innerParsePGN(
         const token = tokens[i];
 
         if (token.type === "Comment") {
-            const comment = parseComment(token.value);
+            const comment = parseComment(readReportMarkup(root, token.value));
 
             if (comment.evaluation) {
                 root.depth = comment.evaluation.depth ?? null;
@@ -566,6 +608,8 @@ function getPgnHeaders(tokens: Token[]): GameHeaders {
         Start,
         Orientation,
         TimeControl,
+        WhiteTimeControl,
+        BlackTimeControl,
         Variant,
         ...other
     } = Object.fromEntries(headersN);
@@ -594,6 +638,8 @@ function getPgnHeaders(tokens: Token[]): GameHeaders {
         start: JSON.parse(Start ?? "[]"),
         orientation: isValidOrientation(Orientation) ? Orientation : "white",
         time_control: TimeControl,
+        white_time_control: WhiteTimeControl,
+        black_time_control: BlackTimeControl,
         variant: Variant,
         other: other,
     };
@@ -603,6 +649,14 @@ function getPgnHeaders(tokens: Token[]): GameHeaders {
 type ColorMap<T> = {
     [key in Color]: T;
 };
+
+function aggregateAccuracy(scores: number[]) {
+    if (!scores.length) return null;
+    if (scores.length === 1) return scores[0];
+    // Smooth the reciprocal near zero so one error cannot dominate a short sample.
+    const smoothedHarmonic = harmonicMean(scores.map((score) => score + 15)) - 15;
+    return (mean(scores) + smoothedHarmonic) / 2;
+}
 
 export function getGameStats(root: TreeNode, headers?: GameHeaders) {
     const whiteAnnotations = {
@@ -641,7 +695,7 @@ export function getGameStats(root: TreeNode, headers?: GameHeaders) {
     const phases = getGamePhases(boards);
     const cplosses: ColorMap<number[]> = { white: [], black: [] };
     const accuracies: ColorMap<number[]> = { white: [], black: [] };
-    const performanceMoves: ColorMap<MoveEvaluation[]> = { white: [], black: [] };
+    const performanceMoves: ColorMap<PerformanceMove[]> = { white: [], black: [] };
     const phaseScores: Record<GamePhase, ColorMap<number[]>> = {
         opening: { white: [], black: [] },
         middlegame: { white: [], black: [] },
@@ -680,12 +734,18 @@ export function getGameStats(root: TreeNode, headers?: GameHeaders) {
 
         if (
             node.reportEvaluation &&
-            !node.book &&
-            node.reportQuality !== "book" &&
+            !isBook &&
             node.reportQuality !== "forced" &&
             (node.reportDepth === undefined || node.reportDepth >= 12)
         ) {
-            performanceMoves[color].push(node.reportEvaluation);
+            const parent = mainline[ply - 1];
+            performanceMoves[color].push({
+                ...node.reportEvaluation,
+                before: boards[ply - 1],
+                previousCapture: parent.san?.includes("x") ? parent.move?.to : undefined,
+                clock: node.clock,
+                phase: phaseAtPly(phases, ply),
+            });
         }
 
         const after = positionScore(ply);
@@ -701,30 +761,41 @@ export function getGameStats(root: TreeNode, headers?: GameHeaders) {
 
         const { best, played } = evaluation;
         const accuracy = getAccuracy(best, played, color);
+        if (accuracy === null) continue;
         cplosses[color].push(getCPLoss(best, played, color));
         accuracies[color].push(accuracy);
         phaseScores[phaseAtPly(phases, ply)][color].push(accuracy);
     }
     const whiteCPL = cplosses.white.length ? mean(cplosses.white) : 0;
     const blackCPL = cplosses.black.length ? mean(cplosses.black) : 0;
-    const whiteAccuracy = accuracies.white.length ? harmonicMean(accuracies.white) : 0;
-    const blackAccuracy = accuracies.black.length ? harmonicMean(accuracies.black) : 0;
     const phaseAccuracy = (phase: GamePhase, color: Color) => {
         const scores = phaseScores[phase][color];
-        if (scores.length === 0) return null;
-        // Smooth the reciprocal near zero so a single error cannot dominate a short phase.
-        if (scores.length === 1) return { accuracy: scores[0], moves: 1 };
-        const smoothedHarmonic = harmonicMean(scores.map((score) => score + 15)) - 15;
-        return { accuracy: (mean(scores) + smoothedHarmonic) / 2, moves: scores.length };
+        const accuracy = aggregateAccuracy(scores);
+        return accuracy === null ? null : { accuracy, moves: scores.length };
     };
+
+    const whitePerformance = inferPerformanceProfile([
+        {
+            moves: performanceMoves.white,
+            color: "white",
+            timeControl: headers?.white_time_control ?? headers?.time_control,
+        },
+    ]);
+    const blackPerformance = inferPerformanceProfile([
+        {
+            moves: performanceMoves.black,
+            color: "black",
+            timeControl: headers?.black_time_control ?? headers?.time_control,
+        },
+    ]);
 
     return {
         totalMoves,
         evaluatedMoves,
         whiteCPL,
         blackCPL,
-        whiteAccuracy,
-        blackAccuracy,
+        whiteAccuracy: aggregateAccuracy(accuracies.white),
+        blackAccuracy: aggregateAccuracy(accuracies.black),
         phases,
         phaseAccuracy: {
             opening: {
@@ -740,16 +811,10 @@ export function getGameStats(root: TreeNode, headers?: GameHeaders) {
                 black: phaseAccuracy("endgame", "black"),
             },
         },
-        whiteEstimatedRating: estimatePerformanceRating({
-            moves: performanceMoves.white,
-            color: "white",
-            ownElo: headers?.white_elo,
-        }),
-        blackEstimatedRating: estimatePerformanceRating({
-            moves: performanceMoves.black,
-            color: "black",
-            ownElo: headers?.black_elo,
-        }),
+        whiteEstimatedRating: whitePerformance.rating,
+        blackEstimatedRating: blackPerformance.rating,
+        whitePerformanceProfile: whitePerformance,
+        blackPerformanceProfile: blackPerformance,
         whiteBook,
         blackBook,
         whiteAnnotations,

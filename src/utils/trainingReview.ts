@@ -4,15 +4,29 @@ import { parseSan } from "chessops/san";
 import { INITIAL_FEN } from "chessops/fen";
 import { emptyHeaders, parseComment, parsePgn } from "chessops/pgn";
 import { isNormal, type Move } from "chessops/types";
-import type { NormalizedGame, TrainingCandidateKind, TrainingGameInput } from "@/bindings";
+import type {
+    NormalizedGame,
+    TrainingCandidate,
+    TrainingGameInput,
+    TrainingScreenedMove,
+} from "@/bindings";
+import { offersMaterial } from "./classification";
 import { query_games } from "./db";
 import { getGamePhases, phaseAtPly } from "./phase";
 import { getTimeControl, parseClockTimeControl } from "./timeControl";
 
+import {
+    createTimingWindow,
+    pressureLimit,
+    type TimingWindow,
+    trainingTimingGroup,
+} from "./trainingTiming";
+
+export { trainingTimingGroup, type TrainingTimingGroup } from "./trainingTiming";
+
 export const TRAINING_GAME_LIMIT = 100;
 const PAGE_SIZE = 100;
 const REVIEW_LIMIT = 20;
-const QUICK_MOVE_MAX_SECONDS = 10;
 const SUPPLEMENT_MIN_PLY_GAP = 4;
 const PRIMARY_SAMPLES_PER_GAME = 3;
 
@@ -29,6 +43,7 @@ interface ReviewMove {
     elapsed: number;
     estimated: boolean;
     clockBefore?: number;
+    window?: TimingWindow;
 }
 
 interface ReviewDecision {
@@ -48,6 +63,7 @@ interface ReviewGame {
     mainline: string[];
     decisions: ReviewDecision[];
     initial: number;
+    increment: number;
 }
 
 export type ReviewEntry = Pick<ReviewGame, "game" | "database" | "color" | "identity"> & {
@@ -239,44 +255,86 @@ export function reviewTrainingGame(
         mainline: mainline.map(({ san }) => san),
         decisions,
         initial,
+        increment,
     };
 }
 
-export function isQuickTrainingMove(
-    timing: ReviewMove | undefined,
-    initial: number,
-): timing is ReviewMove & { clockBefore: number } {
-    return (
-        timing?.clockBefore !== undefined &&
-        timing.elapsed <= QUICK_MOVE_MAX_SECONDS &&
-        timing.clockBefore >= Math.max(30, initial * 0.2)
-    );
+function trainingCandidate(move: ReviewDecision, initial: number): TrainingCandidate {
+    const group = trainingTimingGroup(move.timing, initial);
+    // The engine uses the same loss threshold for ordinary and pressured moves.
+    return { ply: move.ply, kind: group === "quick" || group === "longThink" ? group : "ordinary" };
 }
 
-export type TrainingTimingGroup = "longThink" | "quick" | "ordinary" | "untimed";
-
-export function trainingTimingGroup(
-    timing: ReviewMove | undefined,
-    initial: number,
-): TrainingTimingGroup {
-    if (!timing) return "untimed";
-    if (isQuickTrainingMove(timing, initial)) return "quick";
-    if (timing.elapsed > QUICK_MOVE_MAX_SECONDS && timing.elapsed >= initial * 0.025) {
-        return "longThink";
+// Estimate what the opponent *could* do on the reply, regardless of what they
+// actually played. Only the supplemental search is selected using these signals.
+function tacticalMoveRisk(
+    before: Chess,
+    after: Chess,
+    uci: string,
+    recapture: boolean,
+    middle: boolean,
+) {
+    let check = false;
+    let checkingCapture = false;
+    let mate = false;
+    for (const [from, dests] of after.allDests()) {
+        for (const to of dests) {
+            const promotes = after.board.pawn.has(from) && (to < 8 || to >= 56);
+            const roles = promotes ? (["queen", "rook", "bishop", "knight"] as const) : [undefined];
+            for (const promotion of roles) {
+                const reply = after.clone();
+                reply.play({ from, to, promotion });
+                if (!reply.isCheck()) continue;
+                check = true;
+                checkingCapture ||= legalCapture(after, { from, to, promotion });
+                mate ||= reply.isCheckmate();
+            }
+        }
     }
-    return "ordinary";
+    const choices = [...before.allDests().values()].reduce((n, dests) => n + dests.size(), 0);
+    const offered = offersMaterial(before, [uci], 200);
+    return { mate, offered, checkingCapture, recapture, check, middle, choices };
 }
 
-export function sampleTrainingGame(review: ReviewGame) {
+type Supplement = { move: TrainingCandidate; risk?: ReturnType<typeof tacticalMoveRisk> };
+
+function withSupplement(
+    primary: TrainingCandidate[],
+    options: Supplement[],
+    departure?: number | null,
+): TrainingCandidate[] {
+    if (primary.length !== PRIMARY_SAMPLES_PER_GAME) return primary;
+    const gap = (ply: number) => Math.min(...primary.map((p) => Math.abs(p.ply - ply)));
+    const eligible = options.filter(({ move }) => gap(move.ply) >= SUPPLEMENT_MIN_PLY_GAP);
+    // Forced mate threats take precedence even in book. Otherwise prefer a
+    // quick or time-pressured decision outside theory with concrete tactics.
+    eligible.sort(({ move: a, risk: x }, { move: b, risk: y }) => {
+        if (!x || !y) return Number(!!y) - Number(!!x) || gap(b.ply) - gap(a.ply);
+        return (
+            Number(y.mate) - Number(x.mate) ||
+            (departure ? Number(b.ply >= departure) - Number(a.ply >= departure) : 0) ||
+            Number(y.offered) - Number(x.offered) ||
+            Number(y.checkingCapture) - Number(x.checkingCapture) ||
+            Number(x.recapture) - Number(y.recapture) ||
+            Number(y.check) - Number(x.check) ||
+            Number(y.middle) - Number(x.middle) ||
+            y.choices - x.choices ||
+            b.ply - a.ply
+        );
+    });
+    return eligible.length ? [...primary, eligible[0].move] : primary;
+}
+
+export function sampleTrainingGame(raw: ReviewGame) {
     const pos = Chess.default();
     const moves: string[] = [];
     const boards = [pos.clone()];
     const played: Move[] = [];
     const nonForced = new Set<number>();
-    for (const [index, san] of review.mainline.entries()) {
+    for (const [index, san] of raw.mainline.entries()) {
         const move = parseSan(pos, san);
         if (!move || pos.isEnd()) return undefined;
-        if (pos.turn === review.color && isNormal(move)) {
+        if (pos.turn === raw.color && isNormal(move)) {
             // A legal promotion always comes with multiple promotion choices.
             const ctx = pos.ctx();
             const alternatives = [...pos.board[pos.turn]].some((from) => {
@@ -291,6 +349,18 @@ export function sampleTrainingGame(review: ReviewGame) {
         boards.push(pos.clone());
     }
 
+    const nextWindow = createTimingWindow(raw.initial, raw.increment);
+    const review = {
+        ...raw,
+        decisions: raw.decisions.map((decision) => {
+            const { ply, timing } = decision;
+            if (!timing || !nonForced.has(ply)) return decision;
+            const previous = played[ply - 2];
+            const captured = previous && legalCapture(boards[ply - 2], previous);
+            const window = nextWindow(timing, boards[ply - 1], captured ? previous.to : undefined);
+            return { ...decision, timing: { ...timing, window } };
+        }),
+    };
     const decisions = review.decisions.filter(({ ply }) => nonForced.has(ply));
     const phases = getGamePhases(boards);
     const style: TrainingStyle = {
@@ -315,10 +385,15 @@ export function sampleTrainingGame(review: ReviewGame) {
         }
         return best;
     }, undefined);
+    let quickestRatio = Infinity;
     const quick = postOpening.reduce<ReviewDecision | undefined>((best, decision) => {
         const time = decision.timing;
-        if (!isQuickTrainingMove(time, review.initial)) return best;
-        return time.elapsed <= (best?.timing?.elapsed ?? Infinity) ? decision : best;
+        const limit = time?.window?.quick;
+        if (!time || !limit || trainingTimingGroup(time, review.initial) !== "quick") return best;
+        const ratio = time.elapsed / limit;
+        if (ratio > quickestRatio) return best;
+        quickestRatio = ratio;
+        return decision;
     }, undefined);
     const remaining = decisions.filter((move) => move !== long && move !== quick);
     const later = remaining.filter(({ ply }) => ply > 8);
@@ -330,62 +405,162 @@ export function sampleTrainingGame(review: ReviewGame) {
     const endgame = remaining.filter(({ ply }) => phaseAtPly(phases, ply) === "endgame");
     const pool = bucket === 2 && endgame.length ? endgame : later.length ? later : remaining;
     const ordinary = pool[Math.floor((pool.length * (bucket + 0.5)) / 3)];
-    const samples: [TrainingCandidateKind, ReviewDecision | undefined][] = [
-        ["longThink", long],
-        ["quick", quick],
-        ["ordinary", ordinary],
-    ];
-    const candidates = samples.flatMap(([kind, move]) => (move ? [{ ply: move.ply, kind }] : []));
-    if (!candidates.length) return undefined;
-
-    if (candidates.length === PRIMARY_SAMPLES_PER_GAME) {
-        // Widen coverage with one post-opening position away from the primary picks.
-        let extraQuick: ReviewMove | undefined;
-        let extraOrdinary: ReviewDecision | undefined;
-        let greatestGap = SUPPLEMENT_MIN_PLY_GAP - 1;
-        for (const decision of postOpening) {
-            const gap = Math.min(...candidates.map(({ ply }) => Math.abs(ply - decision.ply)));
-            if (gap < SUPPLEMENT_MIN_PLY_GAP) continue;
-            const { timing } = decision;
-            if (
-                isQuickTrainingMove(timing, review.initial) &&
-                timing.elapsed <= (extraQuick?.elapsed ?? Infinity)
-            ) {
-                extraQuick = timing;
-            }
-            if (gap > greatestGap) {
-                greatestGap = gap;
-                extraOrdinary = decision;
+    const primary = [long, quick, ordinary].flatMap((move) =>
+        move ? [trainingCandidate(move, review.initial)] : [],
+    );
+    if (!primary.length) return undefined;
+    // When one timing group is absent, keep a neutral, well-separated decision
+    // in its slot. Leave the general pick last for a possible opening override.
+    if (primary.length === 2 && ordinary) {
+        let widest = SUPPLEMENT_MIN_PLY_GAP - 1;
+        let spare: ReviewDecision | undefined;
+        for (const move of later) {
+            const gap = Math.min(...primary.map((p) => Math.abs(p.ply - move.ply)));
+            if (gap > widest) {
+                spare = move;
+                widest = gap;
             }
         }
-        if (extraQuick) candidates.push({ ply: extraQuick.ply, kind: "quick" });
-        else if (extraOrdinary) candidates.push({ ply: extraOrdinary.ply, kind: "ordinary" });
+        if (spare) primary.splice(1, 0, trainingCandidate(spare, review.initial));
     }
 
-    const input: TrainingGameInput = { moves, candidates };
-    return { input, review, phases, style, nonForced, preferBookDeparture: bucket === 0 };
+    const supplements: Supplement[] = [];
+    if (primary.length === PRIMARY_SAMPLES_PER_GAME) {
+        for (const decision of postOpening) {
+            const { ply } = decision;
+            // Only the general sample can be replaced by the opening departure.
+            if (primary.slice(0, 2).some((p) => Math.abs(p.ply - ply) < SUPPLEMENT_MIN_PLY_GAP))
+                continue;
+            const move = trainingCandidate(decision, review.initial);
+            const recapture =
+                played[ply - 1].to === played[ply - 2].to &&
+                legalCapture(boards[ply - 2], played[ply - 2]) &&
+                legalCapture(boards[ply - 1], played[ply - 1]);
+            const risk =
+                move.kind === "quick" ||
+                trainingTimingGroup(decision.timing, review.initial) === "pressure"
+                    ? tacticalMoveRisk(
+                          boards[ply - 1],
+                          boards[ply],
+                          moves[ply - 1],
+                          recapture,
+                          phaseAtPly(phases, ply) === "middlegame",
+                      )
+                    : undefined;
+            supplements.push({ move, risk });
+        }
+    }
+    const input: TrainingGameInput = { moves, candidates: withSupplement(primary, supplements) };
+    return {
+        input,
+        review,
+        phases,
+        style,
+        nonForced,
+        supplements,
+        generalPly: ordinary?.ply,
+        longThink: long?.timing,
+        preferBookDeparture: bucket === 0,
+    };
 }
 
 export type TrainingSample = NonNullable<ReturnType<typeof sampleTrainingGame>>;
 
+// Use the full clock trace, independently of what the engine happened to sample.
+// Count forced moves in a streak, but exclude them from decision statistics.
+export function summarizeClockPressure(samples: TrainingSample[]) {
+    const starts: number[] = [];
+    let games = 0;
+    let moves = 0;
+    let pressured = 0;
+    let example: ReviewEntry | undefined;
+    for (const { review, nonForced } of samples) {
+        const { decisions, initial, increment, game, database, identity, color } = review;
+        const limit = pressureLimit(initial, increment);
+        let streak = 0;
+        let first: number | undefined;
+        const previousMoves = moves;
+        for (const [index, decision] of decisions.entries()) {
+            const clock = decision.timing?.clockBefore;
+            if (clock === undefined) {
+                streak = 0;
+                continue;
+            }
+            const low = clock <= limit;
+            if (nonForced.has(decision.ply)) {
+                moves++;
+                if (low) pressured++;
+            }
+            streak = low ? streak + 1 : 0;
+            if (streak === 3 && first === undefined) first = index - 2;
+        }
+        if (moves === previousMoves) continue;
+        games++;
+        if (first === undefined) continue;
+        starts.push(Math.ceil(decisions[first].ply / 2));
+        if (!example) {
+            const before = decisions.slice(Math.max(0, first - 5), first);
+            const [move] = before
+                .filter((m) => nonForced.has(m.ply) && m.timing?.elapsed)
+                .sort((a, b) => (b.timing?.elapsed ?? 0) - (a.timing?.elapsed ?? 0));
+            if (move) example = { game, database, identity, color, move };
+        }
+    }
+    if (!pressured) return undefined;
+    starts.sort((a, b) => a - b);
+    const middle = Math.floor(starts.length / 2);
+    const median = starts.length ? (starts[middle] + starts[starts.length - 1 - middle]) / 2 : null;
+    return { games, moves, pressured, sustained: starts.length, median, example };
+}
+
 export function preferOpeningDeparture(
     sample: TrainingSample,
     ply: number | null | undefined,
+    prefer = true,
 ): TrainingSample {
-    if (ply == null || !sample.nonForced.has(ply)) return sample;
-    if ((ply % 2 === 1) !== (sample.review.color === "white")) return sample;
-    const candidates = [...sample.input.candidates];
-    const existing = candidates.findIndex((candidate) => candidate.ply === ply);
-    if (existing >= 0 && existing < PRIMARY_SAMPLES_PER_GAME) return sample;
-    const index = candidates.findIndex((candidate) => candidate.kind === "ordinary");
-    const departure = { ply, kind: "ordinary" } as const;
-    if (index === -1) candidates.push(departure);
-    else {
-        // Reserve the primary opening slot even when the departure was picked as the supplement.
-        if (existing >= PRIMARY_SAMPLES_PER_GAME) candidates[existing] = candidates[index];
-        candidates[index] = departure;
+    if (ply == null) return sample;
+    const primary = sample.input.candidates.slice(0, PRIMARY_SAMPLES_PER_GAME);
+    let generalPly = sample.generalPly;
+    const departure =
+        prefer && sample.nonForced.has(ply)
+            ? sample.review.decisions.find((decision) => decision.ply === ply)
+            : undefined;
+    if (departure && !primary.some((c) => c.ply === ply)) {
+        const index = primary.findIndex((candidate) => candidate.ply === generalPly);
+        const move = trainingCandidate(departure, sample.review.initial);
+        if (index === -1) primary.push(move);
+        else primary[index] = move;
+        generalPly = ply;
     }
-    return { ...sample, input: { ...sample.input, candidates } };
+    // Re-check spacing against the actual opening pick, including when the
+    // opponent left theory and the general sample is unchanged.
+    const candidates = withSupplement(primary, sample.supplements, ply);
+    const previous = sample.input.candidates;
+    if (
+        previous.length === candidates.length &&
+        candidates.every((c, i) => c.ply === previous[i].ply)
+    )
+        return sample;
+    return { ...sample, generalPly, input: { ...sample.input, candidates } };
+}
+
+export function isSupplemental(sample: TrainingSample, ply: number) {
+    return sample.input.candidates[PRIMARY_SAMPLES_PER_GAME]?.ply === ply;
+}
+
+/** Keep deliberately risky supplemental searches out of the player's rates. */
+export function primaryTrainingStats(samples: TrainingSample[], screened: TrainingScreenedMove[]) {
+    const moves = screened.filter(({ gameIndex, ply }) =>
+        samples[gameIndex]?.input.candidates.some(
+            (move, index) => index < PRIMARY_SAMPLES_PER_GAME && move.ply === ply,
+        ),
+    );
+    return {
+        moves,
+        games: new Set(moves.map((move) => move.gameIndex)).size,
+        best: moves.filter((move) => move.quality === "best").length,
+        nearBest: moves.filter((move) => move.quality !== "other").length,
+    };
 }
 
 export function trainingStartDate(days: number, today = new Date()) {
@@ -449,9 +624,10 @@ export async function loadTrainingReview(
     const games = [...unique.values()]
         .sort((a, b) => gameTimestamp(b.game).localeCompare(gameTimestamp(a.game)))
         .slice(0, TRAINING_GAME_LIMIT);
-    const moves = games
-        .flatMap(({ longestMove, game, database, color, identity }) =>
-            longestMove ? [{ game, database, color, identity, move: longestMove }] : [],
+    const samples = games.flatMap((review) => sampleTrainingGame(review) ?? []);
+    const moves = samples
+        .flatMap(({ longThink, review: { game, database, color, identity } }) =>
+            longThink ? [{ game, database, color, identity, move: longThink }] : [],
         )
         .sort((a, b) => b.move.elapsed - a.move.elapsed)
         .slice(0, REVIEW_LIMIT);
@@ -462,6 +638,7 @@ export async function loadTrainingReview(
         timedMoves: games.reduce((sum, game) => sum + game.timedMoves, 0),
         failedSources,
         moves,
-        samples: games.flatMap((review) => sampleTrainingGame(review) ?? []),
+        samples,
+        pressure: summarizeClockPressure(samples),
     };
 }

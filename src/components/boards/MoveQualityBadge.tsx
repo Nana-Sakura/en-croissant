@@ -18,17 +18,20 @@ import { getNodeAtPath } from "@/utils/treeReducer";
  * annotation is session-only and never marks the game dirty.
  */
 export function MoveQualityBadge() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const store = useContext(TreeStateContext)!;
   const setEngineJudgment = useStore(store, (s) => s.setEngineJudgment);
   const position = useStore(store, (s) => s.position);
   const quality = useMoveQuality();
   const qualityName = quality?.quality;
   const source = quality?.source;
+  // A completed but inconsistent comparison invalidates a previous live badge.
+  // Keep the cached judgment while waiting for a missing side of the search.
+  const inconclusive = qualityName === "none" && quality?.depth !== undefined;
   const engineQuality = useStore(store, (s) => getNodeAtPath(s.root, s.position).engineQuality);
 
   useEffect(() => {
-    if (source === "report") {
+    if (source === "report" || inconclusive) {
       if (engineQuality !== undefined) setEngineJudgment({ path: position });
     } else if (qualityName && qualityName !== "none" && qualityName !== engineQuality) {
       setEngineJudgment({
@@ -38,7 +41,7 @@ export function MoveQualityBadge() {
         path: position,
       });
     }
-  }, [engineQuality, qualityName, source, position, setEngineJudgment]);
+  }, [engineQuality, inconclusive, qualityName, source, position, setEngineJudgment]);
 
   if (!quality || quality.quality === "none") {
     return null;
@@ -47,8 +50,21 @@ export function MoveQualityBadge() {
   const info = QUALITY_INFO[quality.quality];
   const label = t(`Annotate.${info.translationKey}`);
   const best = quality.bestSan ?? quality.bestUci;
-  const tooltip =
-    quality.isBest || !best ? label : `${label} · ${t("Board.Analysis.BestMove", { move: best })}`;
+  const loss =
+    quality.loss !== undefined && quality.loss > 0.01
+      ? t("Board.Analysis.MoveLoss", {
+          loss: new Intl.NumberFormat(i18n.resolvedLanguage, {
+            maximumFractionDigits: 1,
+          }).format(quality.loss),
+        })
+      : undefined;
+  const tooltip = [
+    label,
+    !quality.isBest && best ? t("Board.Analysis.BestMove", { move: best }) : undefined,
+    loss,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   return (
     <Tooltip label={tooltip} withArrow>

@@ -1,4 +1,7 @@
 pub mod training;
+mod variations;
+
+use variations::Variations;
 
 use std::{
     fmt::Display,
@@ -40,14 +43,12 @@ use crate::{
 
 pub struct EngineProcess {
     base: BaseEngine,
-    last_depth: u32,
-    best_moves: Vec<BestMoves>,
-    last_best_moves: Vec<BestMoves>,
+    multipv_limit: u16,
+    variations: Variations,
     last_progress: f32,
     options: EngineOptions,
     go_mode: GoMode,
     running: bool,
-    real_multipv: u16,
     start: Instant,
 }
 
@@ -55,17 +56,16 @@ impl EngineProcess {
     async fn new(path: PathBuf) -> Result<(Self, EngineReader), Error> {
         let mut base = BaseEngine::spawn(path).await?;
         base.init_uci().await?;
+        let multipv_limit = variations::multipv_limit(&base.get_logs());
         let reader = base.take_reader().ok_or(Error::EngineDisconnected)?;
 
         Ok((
             Self {
                 base,
-                last_depth: 0,
-                best_moves: Vec::new(),
-                last_best_moves: Vec::new(),
+                multipv_limit,
+                variations: Variations::default(),
                 last_progress: 0.0,
                 options: EngineOptions::default(),
-                real_multipv: 0,
                 go_mode: GoMode::Infinite,
                 running: false,
                 start: Instant::now(),
@@ -100,24 +100,29 @@ impl EngineProcess {
             .extra_options
             .iter()
             .find(|x| x.name == "MultiPV")
-            .map(|x| x.value.parse().unwrap_or(1))
-            .unwrap_or(1);
+            .and_then(|x| x.value.parse::<u16>().ok())
+            .unwrap_or(1)
+            .clamp(1, self.multipv_limit);
 
-        self.real_multipv = multipv.min(pos.legal_moves().len() as u16);
+        let count = multipv.min(pos.legal_moves().len() as u16);
 
         for option in &options.extra_options {
             if !self.options.extra_options.contains(option) && option.name != "UCI_Chess960" {
-                self.set_option(&option.name, &option.value).await?;
+                if option.name == "MultiPV" {
+                    if self.multipv_limit > 1 {
+                        self.set_option(&option.name, multipv).await?;
+                    }
+                } else {
+                    self.set_option(&option.name, &option.value).await?;
+                }
             }
         }
 
         if fen_changed || options.moves != self.options.moves {
             self.set_position(&options.fen, &options.moves).await?;
         }
-        self.last_depth = 0;
-        self.options = options.clone();
-        self.best_moves.clear();
-        self.last_best_moves.clear();
+        self.options = options;
+        self.variations = Variations::new(count);
         self.last_progress = 0.0;
         Ok(())
     }
@@ -170,6 +175,10 @@ pub struct BestMoves {
     #[derivative(Default(value = "1"))]
     multipv: u16,
     nps: u32,
+    // Previous complete (best, runner-up) pairs for the same first choice, newest first.
+    #[serde(rename = "recentScores", skip_serializing_if = "Option::is_none")]
+    #[specta(optional)]
+    recent_scores: Option<Vec<(ScoreValue, ScoreValue)>>,
 }
 
 #[derive(Serialize, Debug, Clone, Type, Event)]
@@ -201,7 +210,13 @@ fn parse_uci_attrs(
     fen: &Fen,
     moves: &[String],
 ) -> Result<BestMoves, Error> {
+    // A PV alone is not a zero evaluation. Bounds from an unfinished search
+    // are not comparable to the other lines of a completed iteration.
+    if !attrs.iter().any(|a| matches!(a, UciInfoAttribute::Pv(_))) {
+        return Err(Error::NoMovesFound);
+    }
     let mut best_moves = BestMoves::default();
+    let mut scored = false;
 
     let mut pos = parse_fen_and_apply_moves(&fen.to_string(), moves)?;
     let turn = pos.turn();
@@ -230,13 +245,20 @@ fn parse_uci_attrs(
                 best_moves.multipv = multipv;
             }
             UciInfoAttribute::Score(score) => {
+                if score.lower_bound == Some(true)
+                    || score.upper_bound == Some(true)
+                    || score.value == ScoreValue::Mate(0)
+                {
+                    return Err(Error::NoMovesFound);
+                }
+                scored = true;
                 best_moves.score = score;
             }
             _ => (),
         }
     }
 
-    if best_moves.san_moves.is_empty() {
+    if !scored || best_moves.san_moves.is_empty() {
         return Err(Error::NoMovesFound);
     }
 
@@ -353,7 +375,7 @@ pub async fn get_best_moves(
             if options == process.options && go_mode == process.go_mode && process.running {
                 return Ok(Some((
                     process.last_progress,
-                    process.last_best_moves.clone(),
+                    process.variations.complete.clone(),
                 )));
             }
             process.stop().await?;
@@ -383,66 +405,41 @@ pub async fn get_best_moves(
         let mut proc = process.lock().await;
         match parse_one(&line) {
             UciMessage::Info(attrs) => {
-                match parse_uci_attrs(attrs, &proc.options.fen.parse()?, &proc.options.moves) {
-                    Ok(best_moves) => {
-                        if best_moves.score.lower_bound == Some(true)
-                            || best_moves.score.upper_bound == Some(true)
-                        {
-                            continue;
-                        }
-                        let multipv = best_moves.multipv;
-                        let cur_depth = best_moves.depth;
-                        let cur_nodes = best_moves.nodes;
-                        if multipv as usize == proc.best_moves.len() + 1 {
-                            proc.best_moves.push(best_moves);
-                            if multipv == proc.real_multipv {
-                                if proc.best_moves.iter().all(|x| x.depth == cur_depth)
-                                    && cur_depth >= proc.last_depth
-                                {
-                                    let progress = match proc.go_mode {
-                                        GoMode::Depth(depth) => {
-                                            (cur_depth as f64 / depth as f64) * 100.0
-                                        }
-                                        GoMode::Time(time) => {
-                                            (proc.start.elapsed().as_millis() as f64 / time as f64)
-                                                * 100.0
-                                        }
-                                        GoMode::Nodes(nodes) => {
-                                            (cur_nodes as f64 / nodes as f64) * 100.0
-                                        }
-                                        GoMode::PlayersTime(_) => 99.99,
-                                        GoMode::Infinite => 99.99,
-                                    };
-                                    proc.last_depth = cur_depth;
-                                    proc.last_best_moves = proc.best_moves.clone();
-                                    proc.last_progress = progress as f32;
-                                    if lim.check().is_ok() {
-                                        BestMovesPayload {
-                                            best_lines: proc.best_moves.clone(),
-                                            engine: id.clone(),
-                                            tab: tab.clone(),
-                                            fen: proc.options.fen.clone(),
-                                            moves: proc.options.moves.clone(),
-                                            progress,
-                                        }
-                                        .emit(&app)?;
-                                    }
-                                }
-                                proc.best_moves.clear();
+                let proc = &mut *proc;
+                match proc
+                    .variations
+                    .update(attrs, &proc.options.fen.parse()?, &proc.options.moves)
+                {
+                    Ok(true) => {
+                        let best = &proc.variations.complete[0];
+                        let progress = match proc.go_mode {
+                            GoMode::Depth(depth) => best.depth as f64 / depth as f64 * 100.0,
+                            GoMode::Time(time) => {
+                                proc.start.elapsed().as_millis() as f64 / time as f64 * 100.0
                             }
+                            GoMode::Nodes(nodes) => best.nodes as f64 / nodes as f64 * 100.0,
+                            GoMode::PlayersTime(_) | GoMode::Infinite => 99.99,
+                        };
+                        proc.last_progress = progress as f32;
+                        if lim.check().is_ok() {
+                            BestMovesPayload {
+                                best_lines: proc.variations.complete.clone(),
+                                engine: id.clone(),
+                                tab: tab.clone(),
+                                fen: proc.options.fen.clone(),
+                                moves: proc.options.moves.clone(),
+                                progress,
+                            }
+                            .emit(&app)?;
                         }
                     }
-                    Err(e) => match e {
-                        Error::NoMovesFound => {}
-                        _ => {
-                            warn!("Failed to parse info line: {}, error: {:?}", line, e);
-                        }
-                    },
+                    Ok(false) => (),
+                    Err(e) => warn!("Failed to parse info line: {}, error: {:?}", line, e),
                 }
             }
             UciMessage::BestMove { .. } => {
                 BestMovesPayload {
-                    best_lines: proc.last_best_moves.clone(),
+                    best_lines: proc.variations.complete.clone(),
                     engine: id.clone(),
                     tab: tab.clone(),
                     fen: proc.options.fen.clone(),
@@ -565,8 +562,8 @@ pub async fn analyze_game(
 
         let mut extra_options = uci_options.clone();
         if let Some(option) = extra_options.iter_mut().find(|x| x.name == "MultiPV") {
-            // Move classification needs the runner-up lines to tell a good
-            // move from an only move, so never go below three lines.
+            // Request alternatives where supported. set_options applies the
+            // engine's advertised limit and the number of legal moves.
             let value = option.value.parse::<u32>().unwrap_or(1);
             option.value = value.max(3).to_string();
         } else {
@@ -589,24 +586,11 @@ pub async fn analyze_game(
         while let Ok(Some(line)) = reader.next_line().await {
             match parse_one(&line) {
                 UciMessage::Info(attrs) => {
-                    if let Ok(best_moves) =
-                        parse_uci_attrs(attrs, &proc.options.fen.parse()?, moves)
+                    if let Err(e) = proc
+                        .variations
+                        .update(attrs, &proc.options.fen.parse()?, moves)
                     {
-                        let multipv = best_moves.multipv;
-                        let cur_depth = best_moves.depth;
-                        if multipv as usize == proc.best_moves.len() + 1 {
-                            proc.best_moves.push(best_moves);
-                            if multipv == proc.real_multipv {
-                                if proc.best_moves.iter().all(|x| x.depth == cur_depth)
-                                    && cur_depth >= proc.last_depth
-                                {
-                                    current_analysis.best = proc.best_moves.clone();
-                                    proc.last_depth = cur_depth;
-                                }
-                                assert_eq!(proc.best_moves.len(), proc.real_multipv as usize);
-                                proc.best_moves.clear();
-                            }
-                        }
+                        warn!("Failed to parse info line: {}, error: {:?}", line, e);
                     }
                 }
                 UciMessage::BestMove { .. } => {
@@ -615,6 +599,7 @@ pub async fn analyze_game(
                 _ => {}
             }
         }
+        current_analysis.best = std::mem::take(&mut proc.variations.complete);
         analysis.push(current_analysis);
     }
 

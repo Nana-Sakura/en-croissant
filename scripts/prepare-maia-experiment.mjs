@@ -79,7 +79,7 @@ try {
       input: sample.input,
       preferBookDeparture: sample.preferBookDeparture,
       timing: Object.fromEntries(
-        review.decisions
+        sample.review.decisions
           .filter(({ ply }) => sample.nonForced.has(ply))
           .map(({ ply, timing }) => [ply, trainingTimingGroup(timing, review.initial)]),
       ),

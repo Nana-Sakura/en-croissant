@@ -1,4 +1,4 @@
-import { Box, darken, rgba, Tooltip, useMantineTheme } from "@mantine/core";
+import { Box, rgba, Tooltip, useMantineTheme } from "@mantine/core";
 import { IconBook, IconFlag } from "@tabler/icons-react";
 import { useAtom } from "jotai";
 import type { ReactNode, RefObject } from "react";
@@ -10,7 +10,7 @@ import classes from "./MoveCell.module.css";
 
 interface MoveCellProps {
   annotations: Annotation[];
-  /** Engine judgement of this move, shown next to the move but never saved. */
+  /** Display the opening-book icon independently of PGN glyphs. */
   book?: boolean;
   isStart: boolean;
   isCurrentVariation: boolean;
@@ -30,27 +30,9 @@ function MoveCell({ ref, ...props }: MoveCellProps) {
 
   const color = ANNOTATION_INFO[visualAnnotation]?.color || "gray";
   const theme = useMantineTheme();
-  const hoverOpacity = props.isCurrentVariation ? 0.25 : 0.1;
-  let baseLight = theme.colors.gray[8];
-  let hoverLight = rgba(baseLight, hoverOpacity);
-  let baseDark = theme.colors.gray[1];
-  let hoverDark = rgba(baseDark, hoverOpacity);
-  let darkBg = "transparent";
-  let lightBg = "transparent";
-
-  if (color !== "gray") {
-    baseLight = darken(theme.colors[color][6], 0.45);
-    hoverLight = rgba(baseLight, hoverOpacity);
-    baseDark = theme.colors[color][6];
-    hoverDark = rgba(baseDark, hoverOpacity);
-  }
-
-  if (props.isCurrentVariation) {
-    darkBg = rgba(theme.colors[color][6], 0.2);
-    lightBg = rgba(theme.colors[color][6], 0.2);
-    hoverLight = rgba(lightBg, 0.25);
-    hoverDark = rgba(darkBg, 0.25);
-  }
+  const palette = theme.colors[color];
+  const accent = palette[6];
+  const warm = color === "yellow" || color === "orange" || color === "lime";
 
   return (
     <Box
@@ -59,12 +41,11 @@ function MoveCell({ ref, ...props }: MoveCellProps) {
       aria-current={props.isCurrentVariation ? "step" : undefined}
       className={`${classes.cell} ${props.fullWidth ? classes.cellFullWidth : ""}`}
       style={{
-        "--light-color": baseLight,
-        "--light-hover-color": hoverLight,
-        "--dark-color": baseDark,
-        "--dark-hover-color": hoverDark,
-        "--dark-bg": darkBg,
-        "--light-bg": lightBg,
+        "--light-color": palette[warm ? 9 : 8],
+        "--dark-color": palette[color === "gray" ? 1 : 4],
+        "--move-hover-bg": rgba(accent, 0.1),
+        "--move-selected-bg": rgba(accent, 0.2),
+        "--move-accent": accent,
       }}
       onClick={props.onClick}
       onContextMenu={props.onContextMenu}

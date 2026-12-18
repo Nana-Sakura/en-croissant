@@ -1,11 +1,5 @@
 import { expect, test } from "vitest";
-import {
-    formatScore,
-    getAccuracy,
-    getAnnotation,
-    getCPLoss,
-    getWinChance,
-} from "../score";
+import { formatScore, getAccuracy, getAnnotation, getCPLoss, getWinChance } from "../score";
 
 test("should format a positive cp score correctly", () => {
     expect(formatScore({ type: "cp", value: 50 })).toBe("+0.50");
@@ -56,4 +50,22 @@ test("should annotate as ?!", () => {
 test("should not annotate", () => {
     expect(getAnnotation(null, null, { type: "cp", value: -50 }, "white", [])).toBe("");
     expect(getAnnotation(null, null, { type: "cp", value: 50 }, "black", [])).toBe("");
+});
+
+test("a centipawn display cap is not equivalent to a forced mate", () => {
+    const mate = { type: "mate", value: 3 } as const;
+    const won = { type: "cp", value: 1000 } as const;
+    expect(getAccuracy(mate, won, "white")).toBeLessThan(100);
+    expect(getAccuracy(mate, { type: "mate", value: 8 }, "white")).toBe(100);
+    expect(getAccuracy({ type: "mate", value: -3 }, { type: "cp", value: -1000 }, "black")).toBe(
+        getAccuracy(mate, won, "white"),
+    );
+});
+
+test("invalid or strongly contradictory searches do not count as perfect play", () => {
+    const equal = { type: "cp", value: 0 } as const;
+    expect(getAccuracy(equal, { type: "dtz", value: 10 }, "white")).toBeNull();
+    expect(getAccuracy(equal, { type: "mate", value: 0 }, "black")).toBeNull();
+    expect(getAccuracy(equal, { type: "cp", value: -150 }, "black")).toBeNull();
+    expect(getAccuracy(equal, { type: "cp", value: 1 }, "white")).toBe(100);
 });

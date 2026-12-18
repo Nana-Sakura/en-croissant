@@ -33,7 +33,7 @@ import {
     type MasterGamesOptions,
     masterOptionsSchema,
 } from "@/utils/lichess/explorer";
-import { getWinChance, normalizeScore } from "@/utils/score";
+import { positionPoints } from "@/utils/score";
 import { genID, type Tab, tabSchema } from "@/utils/tabs";
 import { getEnginesDir } from "../utils/directories";
 import type { Session } from "../utils/session";
@@ -638,16 +638,17 @@ export const bestMovesFamily = atomFamily(
                     engineMoves.get(`${swapMove(finalFen)}:`) ||
                     engineMoves.get(`${fen}:${gameMoves.join(",")}`);
                 if (moves && moves.length > 0) {
-                    const bestWinChange = getWinChance(
-                        normalizeScore(moves[0].score.value, pos?.turn || "white"),
-                    );
+                    const color = pos?.turn ?? "white";
+                    const bestPoints = positionPoints(moves[0].score.value, color);
                     bestMoves.set(
                         n,
                         moves.reduce<{ pv: string[]; winChance: number }[]>((acc, m) => {
-                            const winChance = getWinChance(
-                                normalizeScore(m.score.value, pos?.turn || "white"),
-                            );
-                            if (bestWinChange - winChance < 10) {
+                            const winChance = positionPoints(m.score.value, color);
+                            if (
+                                bestPoints !== null &&
+                                winChance !== null &&
+                                bestPoints - winChance < 10
+                            ) {
                                 acc.push({ pv: m.uciMoves, winChance });
                             }
                             return acc;

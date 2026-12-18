@@ -43,6 +43,7 @@ export default defineConfig({
     },
     test: {
         environment: "jsdom",
+        css: { include: [/MoveCell\.module\.css$/] },
     },
     define: {
         "import.meta.env.VITE_PLATFORM": JSON.stringify(os.platform()),
